@@ -70,7 +70,7 @@ import java.util.function.Consumer;
  *  - at the top left, the "For You" title and the tabs (Explore, Movies, Shows); at the top right, icon-only glass
  *    buttons (Live TV, HDMI Inputs, Settings), with the focused one's name below it, and the small crypto quotes
  *    (logo + price) at the right end of the tab row;
- *  - three cards with the titles recommended for right now in the selected tab (Recs, from TMDB); the background is
+ *  - three cards with what you watched on Trakt, newest first, by the selected tab (Recs); the background is
  *    the focused card's photo, heavily blurred and almost white (Backdrop); without picks, one of your own photos
  *    (Photos) the same way, or else a light gradient;
  *  - at the bottom, the glass shelf with the apps (icons in each brand's color, like the tvOS Dock; the focused one
@@ -86,15 +86,15 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     // bottom; 40 px between items; 7 columns of 217 px (the apps). The shelf glass extends 36 px past the tiles (the
     // same padding on all four sides) and the tile corners are concentric with it (glass radius = radius + padding).
     private static final float MARGIN = 80, CONTENT_R = 1840;
-    // Hero, anchored at the bottom (a two-line title grows upward).
-    private static final float HERO_TITLE_W = 900;
     // Shelf: tiles with corners concentric with the glass (glass radius = tile radius + padding).
     // Shelf like the tvOS 27 Dock: icons in each brand's color, 48 apart, and the glass bar hugging them with 40 of
     // padding (the focused icon grows 20% without touching its edge). The icons are 16:9, the shape of the apps' TV
     // banners, so those are never stretched: up to 224 × 126, 178 × 100 with eight apps, 133 × 75 with ten
     // (HomeApps.shelfVisible; past that the shelf scrolls).
-    private static final float SHELF_PAD = 40, TILE_GAP = 48;
-    private static final float TILE_RADIUS = 22;
+    // Neon cyberpunk fork: shelf 30% smaller (icons, padding and gaps scaled together) so the background art reads
+    // as the centerpiece.
+    private static final float SHELF_PAD = 28, TILE_GAP = 34;
+    private static final float TILE_RADIUS = 15;   // neon cyberpunk fork: scaled with the smaller shelf
     // Tile focus (Apple TV style): it grows from the center and its shadow drops (it "rises" toward the viewer).
     private static final float FOCUS_GROW = 0.2f;
     // Corner capsule.
@@ -111,7 +111,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     /** Blur radii of the shadow and shadowDeep paints (Shadows needs them to draw the same blur on older TVs). */
     private static final float SHADOW_BLUR = 26, DEEP_BLUR = 30;
     private static final int SKY = 0, HERO = 1, STATUS = 2, PLATTER = 3, TILES = 4, DRAWER = 5, SHEET = 6, TOAST = 7, MENU = 8, RECENT = 9;
-    private static final int Z_STATUS = 0, Z_HERO = 1, Z_SHELF = 2, Z_DRAWER = 3;
+    private static final int Z_STATUS = 0, Z_SHELF = 1, Z_DRAWER = 2;
     private static final ExecutorService LOADER = Executors.newSingleThreadExecutor();
     // Light design (the L_ constants): title, tab bar, three recommendation cards and the shelf.
     // The tab bar is a 68 px capsule; the cards sit on the 5-column grid (the wide one spans 3).
@@ -120,7 +120,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private static final float L_TALL_W = 320, L_CARD_GAP = 40, L_BUTTON = 68, L_BUTTON_GAP = 20, L_BUTTON_CY = 103;
     private static final float L_STATUS = 25, L_STATUS_GAP = 22;
     private static final String[] STATUS_SYMBOLS = {"wifi", "ethernet", "bluetooth", "usb"};
-    private static final float L_PLATTER_TOP = 814, L_TILE_H = 126;
+    private static final float L_PLATTER_TOP = 834, L_TILE_H = 88;   // neon cyberpunk fork: 30% smaller, near the bottom
     private static final float L_DATE_BASE = 330, L_CLOCK_BASE = 540, L_WEATHER_BASE = 626, L_QUOTES_BASE = 694;
     private static final int L_INK = 0xFF1D1D1F, L_DIM = 0xFF6E6E73, L_FAINT = 0xFF8E8E93;
     private static String[] tabs;
@@ -216,7 +216,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private Paint menuTitlePaint, menuSubPaint, menuOptionPaint;
     private final RectF[] cardRects = new RectF[Recs.MAX_CARDS];
     private final List<HomeApps.Item> lightButtons = new ArrayList<>();
-    private Paint lTitle, lTab, lTabOn, lCardTitle, lCardMeta, lQuote, lTip, lDate, lClock, lWeather, lClockQuote;
+    private Paint lTitle, lTab, lTabOn, lCardTitle, lCardMeta, lQuote, lTip, lDate, lClock, lWeather, lClockQuote, lTraktLabel;
     private Shader lightGradient;
     // Continue Watching: the background takes the focused card's colour (worked out once per picture, WatchArt), easing
     // from one to the next. Drawn as a plain fill under a fixed shade, so a colour change creates nothing per frame.
@@ -280,13 +280,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private float capsuleInfoW;
     private int statusIndex;
 
-    // Hero and background
-    private List<Recs.Pick> picks = new ArrayList<>();
-    private int pickIndex, heroSlide = 1;
-    private Hero hero, heroFrom;
-    private long heroFadeAt, bgFadeAt;
-    private final Spring heroFocus = new Spring(0.28f, 0.85f, 0);
-    private final RectF heroButton = new RectF();
+    // Background
+    private long bgFadeAt;
     private Backdrop bgFrom, bgTo;     // null = gradient (no photo)
     private final int[] frostMix = new int[Backdrop.FW * Backdrop.FH];
 
@@ -338,12 +333,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private Paint labelPaint, metaPaint, clockPaint, buttonPaint, capsuleText, tipPaint, quotePaint, staleQuote;
     private Paint rowTitle, drawerLabel, cardTitle, cardText, cardDim, cardDimRight, rainPaint, bigTemp, hourPaint, hourTemp, dayLow;
     private Paint pricePaint, changePaint, sheetTitle;
-    private TextPaint titlePaint, gridLabel, toastPaint;
+    private TextPaint gridLabel, toastPaint;
     private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint imagePaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowSoft = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowDeep = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // Neon cyberpunk fork: glow ring behind the focused shelf tile.
+    private final Paint tileGlowNeon = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // Neon cyberpunk fork: Now Playing bars in a neon accent instead of the quote text's own color.
+    private final Paint nowPlayingBars = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Shadows shadows = new Shadows();
     private final Matrix imageMatrix = new Matrix();
@@ -374,18 +373,6 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private final String[] dayText = new String[5], dayMaxText = new String[5], dayMinText = new String[5];
     private boolean textDays;   // the weather card shows the next days (Home Settings → Forecast) and has them
     private final String[] priceText = new String[HomeData.COINS.length], changeText = new String[HomeData.COINS.length];
-
-    /** What the hero shows: a recommendation or, without any, the date, the time and the weather. */
-    private static final class Hero {
-        String label = "", title = "", meta = "";
-        boolean clock, button;
-        int dots, dot;
-        StaticLayout titleLayout;
-
-        boolean sameText(Hero o) {
-            return o != null && clock == o.clock && label.equals(o.label) && title.equals(o.title) && meta.equals(o.meta);
-        }
-    }
 
     /** One layer of the screen. It draws in full-screen coordinates: the glass needs each pixel's real position. */
     private final class Layer extends View {
@@ -599,11 +586,29 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             checkNotices();
             updatePalette();
             checkNight(true);
-            updatePicks();      // new ones every hour
+            updatePicks();      // the cards and the background's turn
             updateSleep();
+            if (traktPick != null && Prefs.kenBurns()) sky.invalidate();   // neon cyberpunk fork: advance the drift
             handler.postDelayed(this, 15_000);
         }
     };
+
+    /** Neon cyberpunk fork: redraws the shelf every ~120ms so the focused tile's glow can breathe; a no-op (just
+     *  reschedules) when the setting is off, so turning it on takes effect without a restart. */
+    private final Runnable breathingTick = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            if (Prefs.breathingGlow()) tiles.invalidate();
+            handler.postDelayed(this, 120);
+        }
+    };
+
+    /** 0.78 at rest, breathing between ~60% and 100% of that over a 2.4s cycle; `Prefs.breathingGlow()` off: flat. */
+    private float breathingGlow(float base) {
+        if (!Prefs.breathingGlow()) return base;
+        double phase = (SystemClock.uptimeMillis() % 2400L) / 2400.0 * Math.PI * 2;
+        return base * (0.8f + 0.2f * (float) Math.sin(phase));
+    }
 
     HomeView(Activity a) {
         super(a);
@@ -706,6 +711,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (tvInputs != null) tvInputs.registerCallback(inputCallback, handler);
         startStatus();
         handler.postDelayed(tick, 15_000);
+        handler.postDelayed(breathingTick, 120);   // neon cyberpunk fork: self-stops once !running
         playing.start();
         checkNotices();
         hiddenNow.retainAll(Prefs.watchHidden());   // Home Settings may have shown the hidden ones again
@@ -784,10 +790,6 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         } else {
             sheet.snap(0);
             drawer.snap(0);
-        }
-        if (pickIndex != 0 && !picks.isEmpty()) {
-            pickIndex = 0;
-            updatePicks();
         }
         if (tab != 0) selectTab(0);
         retarget(!animated);
@@ -869,8 +871,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         sky.layout(0, 0, width, height);
         place(heroLayer, 0, 0);
         place(status, statusWide ? 0 : width - status.getMeasuredWidth(), 0);
-        place(platter, 0, Math.round(750 * kk));
-        place(tiles, 0, Math.round(790 * kk));
+        place(platter, 0, Math.round(770 * kk));
+        place(tiles, 0, Math.round(810 * kk));
         place(drawerLayer, 0, Math.round(470 * kk));
         sheetLayer.layout(0, 0, width, height);
         menuLayer.layout(0, 0, width, height);
@@ -901,8 +903,6 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         layoutStatus();
         layoutDrawer();
         layoutLight();
-        hero = null;
-        heroFrom = null;
         // No photo yet (or none at all, in Continue Watching): the glass reads the plain background from the first frame.
         if (bgTo == null && bgFadeAt == 0) neutralGlass();
         updatePicks();
@@ -913,13 +913,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void makePaints() {
         labelPaint = Ui.text(Ui.medium, 25 * k, 0xC7FFFFFF);
         labelPaint.setLetterSpacing(0.1f);
-        titlePaint = new TextPaint(Ui.text(Ui.displayMedium, 76 * k, 0xFFFFFFFF));
-        titlePaint.setLetterSpacing(0.005f);
         metaPaint = Ui.text(Ui.medium, 29 * k, 0xD1FFFFFF);
         metaPaint.setLetterSpacing(0.014f);
         clockPaint = Ui.numbers(Ui.thin, 176 * k, 0xFFFFFFFF);
         clockPaint.setLetterSpacing(-0.01f);
-        for (Paint p : new Paint[] {labelPaint, titlePaint, metaPaint, clockPaint}) p.setShadowLayer(22 * k, 0, 2 * k, 0x59000000);
+        for (Paint p : new Paint[] {labelPaint, metaPaint, clockPaint}) p.setShadowLayer(22 * k, 0, 2 * k, 0x59000000);
         lTitle = Ui.text(Ui.displaySemibold, 76 * k, L_INK);
         lTitle.setLetterSpacing(0.004f);
         lTab = Ui.text(Ui.medium, 30 * k, L_DIM);
@@ -931,6 +929,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         lTip = Ui.text(Ui.semibold, 25 * k, L_INK);
         lTip.setTextAlign(Paint.Align.CENTER);
         lDate = Ui.text(Ui.semibold, 34 * k, L_DIM);
+        lTraktLabel = Ui.text(Ui.medium, 20 * k, 0xFFFFFFFF);
+        lTraktLabel.setLetterSpacing(0.02f);
+        lTraktLabel.setShadowLayer(10 * k, 0, 1 * k, 0xCC000000);
         lClock = Ui.numbers(Ui.light, 200 * k, L_INK);
         lClock.setLetterSpacing(-0.01f);
         lWeather = Ui.text(Ui.medium, 34 * k, L_DIM);
@@ -1003,7 +1004,6 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             if (!topReorderFrame) tilesMoving |= moving;
         }
         boolean statusMoving = step(statusFocus, dt);
-        boolean heroMoving = heroFocus.step(dt);
         boolean topMoving = step(topFocus, dt) | topReorderFrame, cardsMoving = step(cardFocus, dt) | step(cardOpen, dt) | cardScroll.step(dt)
                 | step(watchFocus, dt) | watchScroll.step(dt);
         boolean tintMoving = tintMix.step(dt);
@@ -1015,13 +1015,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             if (glassEasing) scene.setGlassMix(tintMix.value);
         }
         if (topMoving) status.invalidate();
-        heroMoving |= topMoving | cardsMoving;
+        boolean heroMoving = topMoving | cardsMoving;
         boolean drawerItemsMoving = step(drawerFocus, dt);
         boolean gridMoving = step(gridFocus, dt) | scroll.step(dt);
         boolean drawerMoving = drawer.step(dt);
         boolean sheetMoving = sheet.step(dt);
         boolean toastFading = tickToast(up);
-        boolean heroFading = tickHeroFade(up);
         boolean bgFading = tickBackgroundFade(up);
         boolean nightMoving = tickNight(up);
         boolean menuMoving = menu.step(dt) | menuPick.step(dt);
@@ -1041,7 +1040,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // glass shows the background where it ended up.
         if (tilesMoving || tilesDirty) tiles.invalidate();
         if (statusMoving || statusDirty || bgFading) status.invalidate();
-        if (heroMoving || heroDirty || heroFading) heroLayer.invalidate();
+        if (heroMoving || heroDirty) heroLayer.invalidate();
         if (drawerItemsMoving || drawerDirty || bgFading) drawerLayer.invalidate();
         if (gridMoving || gridDirty) sheetLayer.invalidate();
         if (drawerMoving || bgFading) sky.invalidate();
@@ -1051,16 +1050,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (updateClock()) {
             layoutStatus();
             status.invalidate();
-            if (hero != null && hero.clock) {
-                refreshHero(false);
-                heroLayer.invalidate();
-            }
-            if (clockMode()) heroLayer.invalidate();
+            heroLayer.invalidate();
         }
 
         // Busy: something is moving, or the sheet or the drawer is open.
         boolean busy = tilesMoving || statusMoving || heroMoving || drawerItemsMoving || gridMoving || drawerMoving
-                || menuMoving || sheetMoving || toastFading || heroFading || bgFading || nightMoving || tintMoving || sheetOpen
+                || menuMoving || sheetMoving || toastFading || bgFading || nightMoving || tintMoving || sheetOpen
                 || sheet.value > 0.001f || recentMoving || drawerOpen || drawer.value > 0.001f || toast != null || !toasts.isEmpty();
         idle = !busy;
         if (busy) Choreographer.getInstance().postFrameCallback(this);
@@ -1121,19 +1116,15 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     }
 
     /**
-     * While the drawer slides, the focus in the drawer, the hero and the capsule jumps instead of animating: the shelf's
+     * While the drawer slides, the focus in the drawer, its cards and the capsule jumps instead of animating: the shelf's
      * focus alone is cheap over the sliding sky (10 ms a frame on a Realtek TCL), but a redraw of the drawer's cards or
-     * of the hero on top of it took 35 to 45 ms of GPU there (most frames dropped when a key came during the slide).
+     * of the top content on top of it took 35 to 45 ms of GPU there (most frames dropped when a key came during the slide).
      */
     private void settleWhileSliding() {
         if (drawer.settled()) return;
         if (settle(drawerFocus)) drawerDirty = true;
         if (settle(cardFocus) | settle(topFocus)) heroDirty = statusDirty = true;
         if (settle(statusFocus)) statusDirty = true;
-        if (!heroFocus.settled()) {
-            heroFocus.snap(heroFocus.target);
-            heroDirty = true;
-        }
     }
 
     private static boolean settle(Spring[] springs) {
@@ -1177,13 +1168,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         scene.applyPalette();
     }
 
-    // MARK: - Recommendations: hero and background
+    // MARK: - Recommendations: background
 
-    private Recs.Pick currentPick() {
-        return picks.isEmpty() ? null : picks.get(Math.min(pickIndex, picks.size() - 1));
-    }
-
-    /** This hour's picks: the cards and the background image (called when Recs notifies and every 15 s). */
+    /** The cards and the background image (called when Recs notifies and every 15 s). */
     private void updatePicks() {
         if (labelPaint == null) return;
         updateCards();
@@ -1192,65 +1179,6 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private static boolean samePicks(List<Recs.Pick> a, List<Recs.Pick> b) {
         if (a.size() != b.size()) return false;
         for (int i = 0; i < a.size(); i++) if (!Recs.key(a.get(i)).equals(Recs.key(b.get(i)))) return false;
-        return true;
-    }
-
-    /**
-     * Rebuilds the hero. With `animate`, a different title slides in while the previous one slides out; details that
-     * arrive later (genre, runtime) just appear.
-     */
-    private void refreshHero(boolean animate) {
-        Hero next = makeHero();
-        if (next.sameText(hero) && hero.dots == next.dots && hero.dot == next.dot && hero.button == next.button) return;
-        boolean other = hero != null && (hero.clock != next.clock || !hero.title.equals(next.title));
-        if (animate && other) {
-            heroFrom = hero;
-            heroFadeAt = SystemClock.uptimeMillis();
-        }
-        boolean layoutChanged = hero == null || hero.clock != next.clock;
-        hero = next;
-        heroDirty = true;
-        if (layoutChanged) layoutStatus();
-    }
-
-    private Hero makeHero() {
-        Hero h = new Hero();
-        Recs.Pick p = currentPick();
-        if (p == null) {
-            h.clock = true;
-            h.label = Ui.date(System.currentTimeMillis()).toUpperCase(Ui.locale());
-            return h;
-        }
-        h.label = Recs.periodLabel();
-        h.title = p.title == null ? "" : p.title;
-        h.meta = p.meta == null ? "" : p.meta;
-        h.button = p.pkg != null;
-        h.dots = picks.size();
-        h.dot = pickIndex;
-        h.titleLayout = StaticLayout.Builder.obtain(h.title, 0, h.title.length(), titlePaint, Math.max(1, Math.round(HERO_TITLE_W * k)))
-                .setMaxLines(2)
-                .setEllipsize(TextUtils.TruncateAt.END)
-                .setLineSpacing(0, 0.94f)
-                .setIncludePad(false)
-                .build();
-        return h;
-    }
-
-    /** ←/→ on the hero: the next (or previous) of this hour's picks. */
-    private boolean browse(int dir) {
-        if (picks.size() < 2) return false;
-        int next = pickIndex;
-        for (int i = 0; i < picks.size(); i++) {
-            next = (next + dir + picks.size()) % picks.size();
-            if (zone != Z_HERO || picks.get(next).pkg != null) break;
-        }
-        if (next == pickIndex) return false;
-        pickIndex = next;
-        heroSlide = dir;
-        refreshHero(true);
-        Backdrop b = recs.backdrop(currentPick());
-        if (b != null) showBackdrop(b);
-        spoken.focusMoved();
         return true;
     }
 
@@ -1469,15 +1397,6 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         return true;
     }
 
-    private boolean tickHeroFade(long up) {
-        if (heroFadeAt == 0) return false;
-        if (fadeEase(heroFadeAt, up) >= 1) {
-            heroFadeAt = 0;
-            heroFrom = null;
-        }
-        return true;
-    }
-
     private float fadeEase(long start, long up) {
         return fadeEase(start, up, FADE_MS);
     }
@@ -1521,15 +1440,13 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         c.drawBitmap(image, null, screen, imagePaint);
     }
 
-    // MARK: - Hero
-
     private static void text(Canvas c, String s, float x, float y, Paint p, int color, float alpha) {
         if (s == null || s.isEmpty()) return;
         p.setColor(Ui.alpha(color, alpha));
         c.drawText(s, x, y, p);
     }
 
-    // MARK: - Corner capsule: time and weather (when the hero shows a recommendation) and icon-only buttons
+    // MARK: - Corner capsule: icon-only buttons
 
     /** Live TV, the inputs with a device on, All Apps and Settings. */
     private static List<HomeApps.Item> statusList(Context c) {
@@ -1561,28 +1478,13 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         layoutStatus();
     }
 
-    private boolean showInfo() {
-        return hero != null && !hero.clock;
-    }
-
     private void layoutStatus() {
         if (capsuleText == null) return;
         int n = statusItems.size();
         float b = BUTTON * k, gap = 4 * k, pad = 6 * k;
-        float info = 0;
-        if (showInfo()) {
-            info = 26 * k + capsuleText.measureText(clockText);
-            HomeData.Weather wx = data.weather;
-            if (!Double.isNaN(wx.temp) && Prefs.weather()) {
-                info += 22 * k + Symbols.width(getContext(), Symbols.weather(wx.code, wx.isDay), 24 * k) + 8 * k
-                        + capsuleText.measureText(HomeData.degrees(wx.temp));
-            }
-            info += 22 * k;
-        }
-        capsuleInfoW = info;
         float buttons = n * b + Math.max(0, n - 1) * gap;
         float right = CONTENT_R * k, top = CAPSULE_TOP * k;
-        float left = right - pad - buttons - (info > 0 ? info + 12 * k : pad);
+        float left = right - pad - buttons - pad;
         capsuleRect.set(left, top, right, top + CAPSULE_H * k);
         float x = right - pad - buttons, cy = capsuleRect.centerY();
         for (int i = 0; i < n; i++) {
@@ -1806,7 +1708,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             float cap = clock ? playingClockCap : playingTabCap, gap = cap * 0.6f;
             float base = clock ? L_QUOTES_BASE * k : (L_TABBAR_TOP + L_TABBAR_H / 2) * k + cap / 2;
             float x = clock ? MARGIN * k : right - playingTabWidth - gap - NowPlaying.barsWidth(cap);
-            NowPlaying.drawBars(c, x, base, cap, text, SystemClock.uptimeMillis() < barsUntil, barRect);
+            nowPlayingBars.setColor(Ui.alpha(0xFF39E8FF, fade));
+            NowPlaying.drawBars(c, x, base, cap, nowPlayingBars, SystemClock.uptimeMillis() < barsUntil, barRect);
             c.drawText(line, x + NowPlaying.barsWidth(cap) + gap, base, text);
             text.setColor(textColor);
             return;
@@ -1918,6 +1821,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         tmp.offset(0, (4 + 14 * f + 6 * l) * k);
         shadowDeep.setColor(Ui.alpha(0xFF000000, tone(0.14f, 0.3f) + tone(0.18f, 0.3f) * fc + 0.14f * Ui.clamp(l)));
         shadows.draw(c, tmp, r0, DEEP_BLUR * k, shadowDeep);
+        // Neon cyberpunk fork: magenta-cyan glow that grows in with focus, behind the icon.
+        if (fc > 0.01f) {
+            tmp.set(-bw / 2, -bh / 2, bw / 2, bh / 2);
+            tileGlowNeon.setColor(Ui.alpha(scene.accent() | 0xFF000000, breathingGlow(0.78f) * fc));
+            shadows.draw(c, tmp, r0, (DEEP_BLUR * 1.9f) * k, tileGlowNeon);
+        }
         c.restore();
         int[] style = TILE_STYLE.get(it.key);
         if (it.logo != null && style != null) {
@@ -2423,11 +2332,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         boolean tilesChanged = aim(tileFocus, !sheetOpen && zone == Z_SHELF ? shelfIndex : -1, snap);
         boolean statusChanged = aim(statusFocus, !sheetOpen && zone == Z_STATUS ? statusIndex : -1, snap);
         boolean drawerChanged = aim(drawerFocus, !sheetOpen && zone == Z_DRAWER ? drawerIndex : -1, snap);
-        boolean heroChanged = heroFocus.target != (!sheetOpen && zone == Z_HERO ? 1 : 0);
-        heroFocus.target = !sheetOpen && zone == Z_HERO ? 1 : 0;
-        if (snap) heroFocus.snap(heroFocus.target);
         boolean topChanged = aim(topFocus, !sheetOpen && zone == Z_TOP ? topIndex : -1, snap);
-        heroChanged |= aim(cardFocus, !sheetOpen && zone == Z_CARDS ? cardIndex : -1, snap) | topChanged;
+        boolean heroChanged = aim(cardFocus, !sheetOpen && zone == Z_CARDS ? cardIndex : -1, snap) | topChanged;
         heroChanged |= aim(cardOpen, cardIndex, snap);
         float scrollTo = Math.max(0, cardIndex - 2);
         heroChanged |= cardScroll.target != scrollTo;
@@ -2448,7 +2354,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         statusChanged |= topChanged;
         tilesDirty |= snap || tilesChanged;
         statusDirty |= snap || statusChanged;
-        heroDirty |= snap || heroChanged;
+        heroDirty |= snap;
         drawerDirty |= snap || drawerChanged;
         spoken.focusMoved();
     }
@@ -3173,9 +3079,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                     if (next == shelfIndex) return;
                     shelfIndex = next;
                 } else if (dy < 0) {
-                    if (hero != null && hero.button) {
-                        zone = Z_HERO;
-                    } else if (!statusItems.isEmpty()) {
+                    if (!statusItems.isEmpty()) {
                         zone = Z_STATUS;
                         statusIndex = shelf.isEmpty() ? 0 : nearest(statusRects, tileRects[shelfIndex].centerX());
                     } else {
@@ -3186,29 +3090,14 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                     openDrawer();
                 }
                 break;
-            case Z_HERO:
-                if (dx != 0) {
-                    if (!browse(dx)) return;
-                } else if (dy < 0) {
-                    if (statusItems.isEmpty()) return;
-                    zone = Z_STATUS;
-                    statusIndex = 0;
-                } else {
-                    zone = Z_SHELF;
-                }
-                break;
             case Z_STATUS:
                 if (dx != 0) {
                     int next = Math.max(0, Math.min(statusItems.size() - 1, statusIndex + dx));
                     if (next == statusIndex) return;
                     statusIndex = next;
                 } else if (dy > 0) {
-                    if (hero != null && hero.button) {
-                        zone = Z_HERO;
-                    } else {
-                        zone = Z_SHELF;
-                        if (!shelf.isEmpty()) shelfIndex = nearest(tileRects, statusRects[statusIndex].centerX());
-                    }
+                    zone = Z_SHELF;
+                    if (!shelf.isEmpty()) shelfIndex = nearest(tileRects, statusRects[statusIndex].centerX());
                 } else {
                     return;
                 }
@@ -3327,11 +3216,6 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             if (others.isEmpty()) return;
             it = others.get(gridIndex);
             r = focusedCell;
-        } else if (zone == Z_HERO) {
-            Recs.Pick p = currentPick();
-            if (p == null || p.pkg == null) return;
-            it = HomeApps.app(p.pkg, Recs.serviceName(p), p.link);
-            r = heroButton;
         } else if (zone == Z_STATUS) {
             if (statusItems.isEmpty()) return;
             it = statusItems.get(statusIndex);
@@ -3377,6 +3261,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         if (it.kind == HomeApps.INPUTS) {
             openInputs();
+            return;
+        }
+        if (it.kind == HomeApps.REFRESH) {
+            traktManualBump++;
+            updateCards();
             return;
         }
         boolean opened = HomeApps.open(activity, it, this, Math.round(r.left), Math.round(r.top),
@@ -4075,15 +3964,25 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void updateCards() {
         cardSlots = Prefs.cards();
         if (!picksMode()) {
-            // No picks on screen: no cards, and the plain gradient behind, or with the clock your photo if there is one.
+            // No picks on screen: no cards. Behind it, in order: what you've watched on Trakt, your own photo with
+            // the clock, or the plain gradient (neon cyberpunk fork adds the first of these).
             if (!cards.isEmpty()) cards = new ArrayList<>();
-            boolean own = clockMode() && Photos.on(getContext());
-            Backdrop b = own ? Photos.backdrop(getContext(), ownReady) : null;
-            if (b != null || !own) showBackdrop(b);
+            Backdrop b = traktBackdrop();
+            if (b != null) {
+                showBackdrop(b);
+            } else {
+                boolean own = clockMode() && Photos.on(getContext());
+                Backdrop ownB = own ? Photos.backdrop(getContext(), ownReady) : null;
+                if (ownB != null || !own) showBackdrop(ownB);
+            }
             heroDirty = true;
             return;
         }
         List<Recs.Pick> list = recs.now(TAB_KIND[tab]);
+        if (!list.isEmpty()) {   // the picks bring their own background
+            traktPick = null;
+            traktShown = null;
+        }
         if (!samePicks(list, cards)) {
             cards = list;
             cardIndex = Math.min(cardIndex, Math.max(0, list.size() - 1));
@@ -4098,10 +3997,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             List<Recs.Pick> other = recs.now(TAB_KIND[t]);
             for (int i = 0; i < Math.min(3, other.size()); i++) recs.backdrop(other.get(i));
         }
-        // Picks bring their own background; without them (no TMDB key), your photo if there is one.
+        // Picks bring their own background; without them (no TMDB key), your photo, or what you've watched on Trakt
+        // (neon cyberpunk fork), if there is one.
         boolean own = !picksOn() && Photos.on(getContext());
         Backdrop b = own ? Photos.backdrop(getContext(), ownReady)
-                : cards.isEmpty() ? null : recs.backdrop(cards.get(Math.min(cardIndex, cards.size() - 1)));
+                : cards.isEmpty() ? traktBackdrop() : recs.backdrop(cards.get(Math.min(cardIndex, cards.size() - 1)));
         if (b != null || (cards.isEmpty() && !own)) showBackdrop(b);
         heroDirty = true;
         spoken.focusMoved();    // new picks under the focused card
@@ -4111,6 +4011,90 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private final Runnable ownReady = () -> {
         if (running) updatePicks();
     };
+
+    // Neon cyberpunk fork: the Trakt-watched title behind the home screen and its picture. They only ever change together
+    // (showAmbient), so the title on screen is always the picture's.
+    private Recs.Pick traktPick;
+    private Backdrop traktShown;
+    private Recs.Pick traktNext;   // this turn's title: on screen as soon as its picture is ready
+    private long sharpShownAt;   // uptime when the picture first showed: drives Ken Burns' progress
+    private int traktManualBump;   // the status row's refresh button: one more turn, right now
+    private long lastTraktPeriod = Long.MIN_VALUE;   // the turn traktNext is for
+    private long onThisDayUntil;   // uptime deadline of today's "On this day"
+    private long statsUntil;
+    private boolean statsActive;
+
+    /**
+     * What you've watched on Trakt, for the home screen's own background when nothing else is already providing one:
+     * shuffled, on Home Settings' own timing (default 5 min). The next one is made ready while this one shows, and the
+     * picture on screen stays until then.
+     */
+    private Backdrop traktBackdrop() {
+        String today = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date());
+        long up = SystemClock.uptimeMillis();
+        Recs.Pick day = recs.onThisDay();
+        if (day != null && !today.equals(Prefs.onThisDayShown()) && recs.ambient(day) != null) {
+            onThisDayUntil = up + 10 * 60_000L;
+            Prefs.setOnThisDayShown(today);
+        }
+        if (day != null && up < onThisDayUntil) return showAmbient(day);
+        long periodMs = Math.max(60_000L, Prefs.bgMinutes() * 60_000L);
+        if (!today.equals(Prefs.statsShown()) && recs.totalWatchedCount() > 0) {
+            statsUntil = up + periodMs;
+            Prefs.setStatsShown(today);
+        }
+        statsActive = up < statsUntil;
+        long period = System.currentTimeMillis() / periodMs + traktManualBump;
+        Recs.Pick turn = recs.ambientAt(period);
+        if (statsActive || turn == null) {   // the stats have no picture: drawLightTop writes them over the gradient
+            traktPick = null;
+            traktShown = null;
+            return null;
+        }
+        // Held for the whole turn: a title just watched moves the others' places in the rotation.
+        if (period != lastTraktPeriod || traktNext == null || (traktNext.detailed && traktNext.backdrop == null)) {
+            traktNext = turn;
+            lastTraktPeriod = period;
+        }
+        Backdrop b = showAmbient(traktNext);
+        if (traktPick == traktNext) recs.ambient(recs.ambientAt(period + 1));
+        return b;
+    }
+
+    /** Puts the title and its picture on screen, when it's ready; the picture that shows now, either way. */
+    private Backdrop showAmbient(Recs.Pick p) {
+        Backdrop b = recs.ambient(p);
+        if (b != null && p != traktPick) {
+            traktPick = p;
+            traktShown = b;
+            sharpShownAt = SystemClock.uptimeMillis();
+            scene.setAccent(timeOfDayTint(averageColor(b.frost)));
+            sky.invalidate();
+        }
+        return traktShown;
+    }
+
+    /** Neon cyberpunk fork: the shelf's own accent leans warmer by day, cooler at night (reuses `night`, already
+     *  computed from the weather's sunrise/sunset for the rest of the theme). */
+    private int timeOfDayTint(int base) {
+        int warm = blend(base, 0xFFFF9050, 0.15f * (1 - night));
+        return blend(warm, 0xFF4050E0, 0.25f * night);
+    }
+
+    private static int averageColor(int[] px) {
+        long r = 0, g = 0, b = 0;
+        int n = px.length;
+        for (int p : px) {
+            r += (p >> 16) & 0xFF;
+            g += (p >> 8) & 0xFF;
+            b += p & 0xFF;
+        }
+        float[] hsv = new float[3];
+        android.graphics.Color.RGBToHSV((int) (r / n), (int) (g / n), (int) (b / n), hsv);
+        hsv[1] = Math.max(0.55f, hsv[1]);   // neon: never washed out
+        hsv[2] = Math.max(0.6f, Math.min(0.95f, hsv[2]));
+        return android.graphics.Color.HSVToColor(hsv);
+    }
 
     // MARK: - Continue watching (Settings > Top of the screen)
 
@@ -4284,7 +4268,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             fill.setColor(0x73000000);
             tmp.set(cell.left + inset, bottom - bar, cell.right - inset, bottom);
             c.drawRoundRect(tmp, bar / 2, bar / 2, fill);
-            fill.setColor(0xF2FFFFFF);
+            fill.setColor(0xF239E8FF);   // neon cyberpunk fork: cyan fill instead of plain white
             tmp.right = tmp.left + Math.max(bar, tmp.width() * progress);
             c.drawRoundRect(tmp, bar / 2, bar / 2, fill);
         }
@@ -4578,8 +4562,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // Drawer open: the background lightens (by day) or darkens (at night), as a filter on the drawing itself.
         android.graphics.ColorFilter v = veil(tone(0.32f, 0.42f) * Ui.clamp(drawer.value), blend(0xFFFFFFFF, 0xFF000000, night));
         if (bgTo == null || (fading && bgFrom == null)) {
-            if (lightGradient == null) lightGradient = Ui.gradient(h, 0xFFF5F5F7, 0xFFE2E2E7);
-            if (nightGradient == null) nightGradient = Ui.gradient(h, 0xFF1C1C1E, 0xFF0B0B0D);
+            // Neon cyberpunk fork: both phases stay in the magenta/violet/cyan family instead of gray/black.
+            if (lightGradient == null) lightGradient = Ui.gradient(h, 0xFF2A1250, 0xFF160A33);
+            if (nightGradient == null) nightGradient = Ui.gradient(h, 0xFF0A0618, 0xFF03010A);
             fill.setColorFilter(v);
             fill.setColor(0xFF000000);
             if (continueMode()) {
@@ -4598,9 +4583,116 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             fill.setColorFilter(null);
         }
         imagePaint.setColorFilter(v);
-        if (fading && bgFrom != null) drawLightImage(c, bgFrom, bgTo == null ? 1 - e : 1);
-        if (bgTo != null) drawLightImage(c, bgTo, fading ? e : 1);
+        // Neon cyberpunk fork: the Trakt-watched ambient background draws its sharp, unblurred image here instead of
+        // the frosted one above (that blur is for legibility behind a picks row, which isn't showing).
+        Bitmap sharp = traktShown != null ? traktShown.image : null;
+        if (sharp != null) {
+            if (Prefs.kenBurns()) drawKenBurns(c, sharp);
+            else drawImage(c, sharp, 1);
+            if (Prefs.vignette()) drawVignette(c);
+            if (Prefs.weatherOverlay()) drawWeatherOverlay(c);
+        } else {
+            if (fading && bgFrom != null) drawLightImage(c, bgFrom, bgTo == null ? 1 - e : 1);
+            if (bgTo != null) drawLightImage(c, bgTo, fading ? e : 1);
+        }
         imagePaint.setColorFilter(null);
+        drawScanlines(c);
+    }
+
+    /** Slow zoom and pan over the picture's whole time on screen (Prefs.bgMinutes()): classic idle-screen motion. */
+    private void drawKenBurns(Canvas c, Bitmap img) {
+        long durationMs = Math.max(60_000L, Prefs.bgMinutes() * 60_000L);
+        float t = Ui.clamp((SystemClock.uptimeMillis() - sharpShownAt) / (float) durationMs);
+        float base = Math.max(w / (float) img.getWidth(), h / (float) img.getHeight());
+        float s = base * (1f + 0.12f * t);
+        float dw = img.getWidth() * s, dh = img.getHeight() * s;
+        int dir = traktPick == null ? 0 : Recs.key(traktPick).hashCode();
+        float panX = ((dir & 1) == 0 ? -1 : 1) * 0.04f * dw * t;
+        float panY = ((dir & 2) == 0 ? -1 : 1) * 0.04f * dh * t;
+        float left = (w - dw) / 2f + panX, top = (h - dh) / 2f + panY;
+        tmp.set(left, top, left + dw, top + dh);
+        imagePaint.setShader(null);
+        imagePaint.setAlpha(255);   // a fade leaves it near 0: the poster drew as a black screen
+        c.drawBitmap(img, null, tmp, imagePaint);
+    }
+
+    private android.graphics.RadialGradient vignetteShader;
+
+    /** A soft dark falloff at the edges, so the shelf and text stay readable over a bright picture. */
+    private void drawVignette(Canvas c) {
+        if (vignetteShader == null || vignetteW != w || vignetteH != h) {
+            vignetteW = w;
+            vignetteH = h;
+            vignetteShader = new android.graphics.RadialGradient(w / 2f, h / 2f, Math.max(w, h) * 0.75f,
+                    new int[] {0x00000000, 0x33000000, 0x8A000000}, new float[] {0.55f, 0.85f, 1f}, Shader.TileMode.CLAMP);
+        }
+        fill.setShader(vignetteShader);
+        c.drawRect(screen, fill);
+        fill.setShader(null);
+    }
+
+    private int vignetteW, vignetteH;
+
+    private float[] weatherDrops;   // x,y pairs, fixed scatter built once per screen size
+    private int weatherDropsFor = -1;
+    private final Paint weatherPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    /**
+     * A light rain-streak or snow-dot overlay when it's actually raining or snowing outside (Open-Meteo's code,
+     * already fetched for the weather widget). A fixed scatter, not falling particles: true animated rain would need
+     * a continuous per-frame redraw loop this hand-drawn renderer doesn't otherwise run, and a still mood overlay
+     * reads fine at a glance on an ambient background. Toggle: Home Settings > Picks > Background: weather effects.
+     */
+    private void drawWeatherOverlay(Canvas c) {
+        HomeData.Weather wx = data.weather;
+        if (wx == null || wx.code < 0) return;
+        boolean rain = (wx.code >= 51 && wx.code <= 67) || (wx.code >= 80 && wx.code <= 82) || wx.code >= 95;
+        boolean snow = (wx.code >= 71 && wx.code <= 77) || wx.code == 85 || wx.code == 86;
+        if (!rain && !snow) return;
+        if (weatherDropsFor != w * 31 + h) {
+            java.util.Random r = new java.util.Random(0x5EA5047);
+            weatherDrops = new float[160];
+            for (int i = 0; i < weatherDrops.length; i += 2) {
+                weatherDrops[i] = r.nextFloat() * w;
+                weatherDrops[i + 1] = r.nextFloat() * h;
+            }
+            weatherDropsFor = w * 31 + h;
+        }
+        if (rain) {
+            weatherPaint.setColor(0x2AAEE8FF);
+            weatherPaint.setStrokeWidth(2f * k);
+            for (int i = 0; i < weatherDrops.length; i += 2) {
+                float x = weatherDrops[i], y = weatherDrops[i + 1];
+                c.drawLine(x, y, x - 10 * k, y + 34 * k, weatherPaint);
+            }
+        } else {
+            weatherPaint.setColor(0x33FFFFFF);
+            weatherPaint.setStyle(Paint.Style.FILL);
+            for (int i = 0; i < weatherDrops.length; i += 2) {
+                c.drawCircle(weatherDrops[i], weatherDrops[i + 1], 2.5f * k, weatherPaint);
+            }
+        }
+    }
+
+    private Shader scanlineShader;
+    private final Paint scanlinePaint = new Paint();
+
+    /**
+     * Neon cyberpunk fork: a thin, low-alpha repeating scanline texture over the background (a 1x4 tileable bitmap
+     * stretched by a BitmapShader, so it's one draw call and no per-frame cost).
+     */
+    private void drawScanlines(Canvas c) {
+        if (scanlineShader == null) {
+            Bitmap line = Bitmap.createBitmap(1, 4, Bitmap.Config.ALPHA_8);
+            line.setPixel(0, 0, 0x40000000);
+            line.setPixel(0, 1, 0);
+            line.setPixel(0, 2, 0);
+            line.setPixel(0, 3, 0);
+            scanlineShader = new BitmapShader(line, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+            scanlinePaint.setShader(scanlineShader);
+            scanlinePaint.setColor(0xFF000000);
+        }
+        c.drawRect(screen, scanlinePaint);
     }
 
     /** The card's colour as a pale tint by day, a deep one at night, with a fixed shade toward the bottom. */
@@ -4666,12 +4758,105 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (night > 0.001f) drawImage(c, b.nightImage, alpha * night);
     }
 
+    private Paint statsBigPaint, statsLabelPaint, statsHeadPaint, statsColHeadPaint, statsCardPaint, statsLinePaint;
+
+    /**
+     * Once-a-day watched flash: a glass stat card, two columns — all-time on the left, this year on the right —
+     * for Movies, Series and Episodes, with a glowing border and glowing numbers in the theme's own accent color.
+     */
+    private void drawStatsFlash(Canvas c) {
+        if (statsBigPaint == null) {
+            statsBigPaint = Ui.numbers(Ui.light, 58 * k, 0xFFFFFFFF);
+            statsLabelPaint = Ui.text(Ui.medium, 19 * k, 0x99FFFFFF);
+            statsHeadPaint = Ui.text(Ui.semibold, 28 * k, 0xFFFFFFFF);
+            statsColHeadPaint = Ui.text(Ui.semibold, 17 * k, 0x99FFFFFF);
+            statsCardPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            statsLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            statsLinePaint.setStyle(Paint.Style.STROKE);
+        }
+        int accent = scene.accent() | 0xFF000000;
+
+        float cardLeft = MARGIN * k, cardTop = (L_DATE_BASE - 86) * k;
+        float cardW = 660 * k, cardH = 470 * k, radius = 28 * k;
+        RectF card = new RectF(cardLeft, cardTop, cardLeft + cardW, cardTop + cardH);
+
+        // Glass panel, with a soft layered glow around its border (cheap: a few widening, fading strokes).
+        statsCardPaint.setColor(0x3D000000);
+        c.drawRoundRect(card, radius, radius, statsCardPaint);
+        for (int i = 4; i >= 1; i--) {
+            statsLinePaint.setStrokeWidth(i * 2.2f * k);
+            statsLinePaint.setColor(Ui.alpha(accent, 0.10f * i));
+            c.drawRoundRect(card, radius, radius, statsLinePaint);
+        }
+        statsLinePaint.setStrokeWidth(1.5f * k);
+        statsLinePaint.setColor(Ui.alpha(accent, 0.9f));
+        c.drawRoundRect(card, radius, radius, statsLinePaint);
+
+        float pad = 38 * k;
+        float headX = card.left + pad, headY = card.top + 56 * k;
+        statsHeadPaint.setShadowLayer(16 * k, 0, 0, Ui.alpha(accent, 0.85f));
+        String head = Ui.tr("Your Trakt stats").toUpperCase(Ui.locale());
+        c.drawText(head, headX, headY, statsHeadPaint);
+        statsHeadPaint.clearShadowLayer();
+
+        statsLinePaint.setStrokeWidth(1 * k);
+        statsLinePaint.setColor(0x26FFFFFF);
+        c.drawLine(card.left + pad, headY + 22 * k, card.right - pad, headY + 22 * k, statsLinePaint);
+
+        float colHeadY = headY + 66 * k;
+        float leftX = card.left + pad, rightX = card.left + cardW * 0.56f;
+        statsColHeadPaint.setColor(0x99FFFFFF);
+        c.drawText(Ui.tr("ALL TIME"), leftX, colHeadY, statsColHeadPaint);
+        statsColHeadPaint.setColor(Ui.alpha(accent, 0.95f));
+        c.drawText(Ui.tr("THIS YEAR"), rightX, colHeadY, statsColHeadPaint);
+
+        float dividerX = (leftX + rightX) / 2 + 42 * k;
+        statsLinePaint.setColor(0x22FFFFFF);
+        c.drawLine(dividerX, colHeadY + 16 * k, dividerX, card.bottom - pad, statsLinePaint);
+
+        String[] rowLabels = {Ui.tr("Movies"), Ui.tr("Series"), Ui.tr("Episodes")};
+        int[] allTime = {recs.totalMovies(), recs.totalShows(), recs.totalEpisodes()};
+        int[] thisYear = {recs.totalMoviesThisYear(), recs.totalShowsThisYear(), recs.totalEpisodesThisYear()};
+        float rowH = (cardH - (colHeadY - card.top) - 60 * k) / 3;
+        float rowStartY = colHeadY + 58 * k;
+        for (int i = 0; i < 3; i++) {
+            float y = rowStartY + i * rowH;
+            statsBigPaint.setColor(0xFFFFFFFF);
+            statsBigPaint.setShadowLayer(10 * k, 0, 0, 0x66FFFFFF);
+            c.drawText(String.valueOf(allTime[i]), leftX, y, statsBigPaint);
+            statsBigPaint.setColor(Ui.alpha(accent, 1f));
+            statsBigPaint.setShadowLayer(16 * k, 0, 0, Ui.alpha(accent, 0.95f));
+            c.drawText(String.valueOf(thisYear[i]), rightX, y, statsBigPaint);
+            statsBigPaint.clearShadowLayer();
+            statsLabelPaint.setColor(0x99FFFFFF);
+            c.drawText(rowLabels[i], leftX, y + 26 * k, statsLabelPaint);
+        }
+    }
+
     private void drawLightTop(Canvas c) {
         applyTone();
         if (clockMode()) {
             titleRight = 0;
-            drawClock(c);
-            if (HomeData.coinCount() > 0 || playingTab != null) drawQuotes(c);
+            // Neon cyberpunk fork: the Trakt-watched ambient background stands on its own, no clock over it — but
+            // only once it actually has an image ready, so there's never a blank gap while it's still downloading.
+            if (statsActive) {
+                drawStatsFlash(c);
+            } else if (traktPick == null) {
+                drawClock(c);
+                if (HomeData.coinCount() > 0 || playingTab != null) drawQuotes(c);
+            } else if (traktPick.tag != null) {
+                // Neon cyberpunk fork: "On this day" caption, in place of the clock, for its 10-minute window.
+                int accent = scene.accent() | 0xFF000000;
+                lDate.setColor(Ui.alpha(accent, 0.9f));
+                String label = Ui.tr("On this day").toUpperCase(Ui.locale());
+                c.drawText(label, MARGIN * k - Ui.leftBearing(lDate, label), L_DATE_BASE * k, lDate);
+                String title = traktPick.title == null ? "" : traktPick.title;
+                String tag = traktPick.tag == null ? "" : " · " + traktPick.tag;
+                lDate.setColor(0xFFFFFFFF);
+                c.drawText(title + tag, MARGIN * k - Ui.leftBearing(lDate, title), (L_DATE_BASE + 46) * k, lDate);
+            } else {
+                drawTraktLabel(c);
+            }
             return;
         }
         String hello = picksMode() ? Ui.tr("For You") : Ui.tr("Continue Watching");
@@ -4717,6 +4902,35 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     private boolean picksOn() {
         return Recs.hasKey(getContext());
+    }
+
+    /**
+     * Neon cyberpunk fork: a small top-left label naming the ambient background's title and when Trakt says it was
+     * watched — so a poster that looks unfamiliar can be checked against trakt.tv instead of just taken on faith.
+     */
+    private void drawTraktLabel(Canvas c) {
+        if (traktPick == null) return;
+        String title = traktPick.title == null ? "" : traktPick.title;
+        String year = "";
+        if (traktPick.meta != null) {
+            int sep = traktPick.meta.indexOf(" · ");
+            String first = sep < 0 ? traktPick.meta : traktPick.meta.substring(0, sep);
+            if (first.length() == 4 && first.chars().allMatch(Character::isDigit)) year = " (" + first + ")";
+        }
+        String watched = Recs.watchedLabel(traktPick.watchedAt);
+        String line = title + year + (watched.isEmpty() ? "" : "  ·  watched " + watched);
+        float padX = 14 * k, padY = 7 * k, top = 10 * k;
+        float left = MARGIN * k - padX;
+        float textW = lTraktLabel.measureText(line);
+        float textTop = top + padY, baseline = textTop - lTraktLabel.ascent();
+        tmp.set(left, top, left + textW + padX * 2, baseline + lTraktLabel.descent() + padY);
+        int accent = scene.accent() | 0xFF000000;
+        fill.setShader(null);
+        fill.setColor(Ui.alpha(0xFF0A0614, 0.62f));
+        c.drawRoundRect(tmp, 8 * k, 8 * k, fill);
+        border.setColor(Ui.alpha(accent, 0.55f));
+        c.drawRoundRect(tmp, 8 * k, 8 * k, border);
+        c.drawText(line, left + padX - Ui.leftBearing(lTraktLabel, line), baseline, lTraktLabel);
     }
 
     private void drawClock(Canvas c) {

@@ -2,11 +2,9 @@ package io.freemytv;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
@@ -205,7 +203,7 @@ public class SettingsActivity extends Activity {
         private List<String[]> watchApps;
         private int watchScan, watchHiddenCount;
         private final RectF tmp = new RectF(), rowRect = new RectF(), focusBox = new RectF();
-        private JSONObject state = new JSONObject(), recs = new JSONObject();
+        private JSONObject state = new JSONObject();
         private boolean hasKey;
         private int screen = MAIN, focus;
         private boolean running, okDown, backDown, wasBusy, framePending;
@@ -238,7 +236,6 @@ public class SettingsActivity extends Activity {
                 state = HomeMode.state(getContext());
                 sleepLeft = SleepTimer.minutesLeft(getContext());
                 hasKey = Recs.hasKey(getContext());
-                recs = Recs.status(getContext());
                 String updatesWas = updatesValue();
                 updates = Updates.state(getContext());
                 if (screen == HOME_SETTINGS && pickScroll + focus == updatesRow() && !updatesWas.equals(updatesValue())) {
@@ -272,7 +269,7 @@ public class SettingsActivity extends Activity {
                 wasBusy = nowBusy;
                 // Redrawn only when something shown changed: also My Photos' count (Immich's arrive while it shows) and
                 // the minute (the notices' "{n} min ago").
-                String stamp = state.toString() + recs.toString() + updates.toString() + ":" + sleepLeft + ":" + whyNow
+                String stamp = state.toString() + updates.toString() + ":" + sleepLeft + ":" + whyNow
                         + ":" + hasKey + ":" + pendingAt + ":" + stalled + ":" + busy() + ":" + updatesValue()
                         + ":" + (Trakt.available() ? traktValue() : "") + ":" + System.currentTimeMillis() / 60_000
                         + ":" + (screen == HOME_SETTINGS ? Photos.files(getContext()).size() : 0);
@@ -658,20 +655,15 @@ public class SettingsActivity extends Activity {
             drawNotices(c, y + 40 * k);
         }
 
-        /** Home screen picks: status, and the credit TMDB asks for. */
+        /** Home screen picks: the missing key, and the credits TMDB and Watchmode ask for. */
         private float drawRecs(Canvas c, float y) {
             float x = LIST_X * k + 30 * k;
             c.drawText(Ui.tr("RECOMMENDATIONS"), x, y, header);
-            String line;
-            String error = recs.optString("error");
-            int count = recs.optInt("count");
-            if (!hasKey) line = Ui.tr("No TMDB key: add yours in Home Settings > TMDB key.");
-            else if (error.equals(Recs.NO_KNOWN_APPS)) line = Ui.tr("None of the TV's streaming apps can give picks.");
-            else if (error.equals(Recs.NO_APPS)) line = Ui.trf("TMDB has none of the TV's apps for tmdb_region={region}.", "region", Recs.REGION);
-            else if (!error.isEmpty()) line = Ui.trf("Error: {error}.", "error", error);
-            else if (count > 0) line = Ui.trf("On · {n} titles from the TV's apps, new ones every hour.", "n", count);
-            else line = Ui.tr("Fetching titles…");
-            c.drawText(TextUtils.ellipsize(line, notice, 790 * k, TextUtils.TruncateAt.END).toString(), x, y + 42 * k, notice);
+            if (!hasKey) {
+                String line = Ui.tr("No TMDB key: add yours in Home Settings > TMDB key.");
+                c.drawText(TextUtils.ellipsize(line, notice, 790 * k, TextUtils.TruncateAt.END).toString(), x, y + 42 * k, notice);
+            }
+            if (hasKey) y -= 36 * k;   // no line to leave room for
             version.setTextAlign(Paint.Align.LEFT);
             c.drawText(Ui.tr("This product uses the TMDB API but is not endorsed or certified by TMDB."), x, y + 78 * k, version);
             if (!Recs.watchmodeKey().isEmpty()) {
@@ -1053,21 +1045,82 @@ public class SettingsActivity extends Activity {
             return key.length() < 4 ? Ui.tr("Not set") : "•••• " + key.substring(key.length() - 4);
         }
 
+        private static final String[] BG_MINUTE_CHOICES = {"1", "5", "10", "15", "30"};
+
         private String[] picksLabels() {
-            return Trakt.available() ? new String[] {Ui.tr("Picks per tab"), Ui.tr("Picks from"), Ui.tr("Cartoons and anime"), "Trakt"}
-                    : new String[] {Ui.tr("Picks per tab"), Ui.tr("Picks from"), Ui.tr("Cartoons and anime")};
+            List<String> l = new ArrayList<>();
+            l.add(Ui.tr("Picks per tab"));
+            l.add(Ui.tr("Picks from"));
+            if (Trakt.available()) l.add("Trakt");
+            if (Trakt.signedIn(getContext())) {
+                // Neon cyberpunk fork: the watched-history screensaver and the ambient background's own effects,
+                // only once actually signed in (nothing to show before).
+                l.add(Ui.tr("Screensaver: watched"));
+                l.add(Ui.tr("Background: timing"));
+                l.add(Ui.tr("Background: Ken Burns"));
+                l.add(Ui.tr("Background: vignette"));
+                l.add(Ui.tr("Background: breathing glow"));
+                l.add(Ui.tr("Background: weather effects"));
+            }
+            return l.toArray(new String[0]);
         }
 
         private String[] picksValues() {
             String from = someServicesOff ? Ui.tr("services|Some") : Ui.tr("services|All");
-            String animation = onOff(!Prefs.hideAnimation());
-            return Trakt.available() ? new String[] {String.valueOf(Prefs.cards()), from, animation, traktValue()}
-                    : new String[] {String.valueOf(Prefs.cards()), from, animation};
+            List<String> v = new ArrayList<>();
+            v.add(String.valueOf(Prefs.cards()));
+            v.add(from);
+            if (Trakt.available()) v.add(traktValue());
+            if (Trakt.signedIn(getContext())) {
+                v.add(onOff(Prefs.saverTraktWatched()));
+                v.add(Ui.trf("{n} min", "n", Prefs.bgMinutes()));
+                v.add(onOff(Prefs.kenBurns()));
+                v.add(onOff(Prefs.vignette()));
+                v.add(onOff(Prefs.breathingGlow()));
+                v.add(onOff(Prefs.weatherOverlay()));
+            }
+            return v.toArray(new String[0]);
         }
 
-        /** The Trakt row on the Picks screen (the last one), only with a Trakt API app in config.properties; else -1. */
+        /** The Trakt row on the Picks screen, only with a Trakt API app in config.properties; else -1. */
         private static int traktRow() {
-            return Trakt.available() ? 3 : -1;
+            return Trakt.available() ? 2 : -1;
+        }
+
+        /** Neon cyberpunk fork: the watched-history screensaver row, right after Trakt's, only once signed in. */
+        private int watchedRow() {
+            return Trakt.signedIn(getContext()) ? (Trakt.available() ? 3 : 2) : -1;
+        }
+
+        // Neon cyberpunk fork: the ambient background's own rows, right after watchedRow(); -1 (never asked for)
+        // when not signed in.
+        private int bgTimingRow() {
+            return watchedRow() < 0 ? -1 : watchedRow() + 1;
+        }
+
+        private int kenBurnsRow() {
+            return watchedRow() < 0 ? -1 : watchedRow() + 2;
+        }
+
+        private int vignetteRow() {
+            return watchedRow() < 0 ? -1 : watchedRow() + 3;
+        }
+
+        private int breathingGlowRow() {
+            return watchedRow() < 0 ? -1 : watchedRow() + 4;
+        }
+
+        private int weatherOverlayRow() {
+            return watchedRow() < 0 ? -1 : watchedRow() + 5;
+        }
+
+        /** Neon cyberpunk fork: steps Background: timing through BG_MINUTE_CHOICES, wrapping. */
+        private void stepBgMinutes(int dir) {
+            int cur = Prefs.bgMinutes();
+            int i = 0;
+            for (int j = 0; j < BG_MINUTE_CHOICES.length; j++) if (Integer.parseInt(BG_MINUTE_CHOICES[j]) == cur) i = j;
+            i = Math.floorMod(i + dir, BG_MINUTE_CHOICES.length);
+            Prefs.setBgMinutes(Integer.parseInt(BG_MINUTE_CHOICES[i]));
         }
 
         private String traktValue() {
@@ -1433,8 +1486,8 @@ public class SettingsActivity extends Activity {
                 if (focus == 0) {
                     int n = Prefs.cards() - 3, span = Recs.MAX_CARDS - 3 + 1;
                     Prefs.setCards(3 + (n + dir + span) % span);
-                } else if (focus == 2) {
-                    Prefs.setHideAnimation(!Prefs.hideAnimation());
+                } else if (focus == bgTimingRow()) {
+                    stepBgMinutes(dir);
                 }
                 return;
             }
@@ -2373,10 +2426,10 @@ public class SettingsActivity extends Activity {
                     LIST_X * k + 30 * k, hy, hint);
         }
 
-        /** "Some" only when one of the services the TV has is off (one it doesn't have, a typo in hide_services, or one found by name that starts off, doesn't count). */
+        /** "Some" only when one of the services the TV has is off (one it doesn't have, or a typo in hide_services, doesn't count). */
         private void countServicesOff() {
             someServicesOff = false;
-            for (String[] service : Recs.installedServices(getContext())) someServicesOff |= service[0].indexOf('.') < 0 && Prefs.serviceOff(service[0]);
+            for (String[] service : Recs.installedServices(getContext())) someServicesOff |= Prefs.serviceOff(service[0]);
         }
 
         private void toggleService() {
@@ -2423,7 +2476,7 @@ public class SettingsActivity extends Activity {
                 rowRect.set(LIST_X * k, y, LIST_R * k, y + LIST_ROW_H * k);
                 float f = drawRowBackground(c, i);
                 rowLabel.setColor(blend(0xF2FFFFFF, INK, f));
-                boolean locked = unavailable(i) != null, watchOff = !keys && from + i == WATCH_ROW && watchLocked();
+                boolean locked = unavailable(i) != null, watchOff = screen == HOME_SETTINGS && from + i == WATCH_ROW && watchLocked();
                 if (locked) values[from + i] = Ui.tr("Unavailable");
                 rowValue.setColor(blend(locked ? 0x59FFFFFF : 0xB3FFFFFF, locked ? 0x591C1C1E : 0xB31C1C1E, f));
                 if (watchOff) rowValue.setColor(blend(0x59FFFFFF, 0x591C1C1E, f));
@@ -2431,7 +2484,7 @@ public class SettingsActivity extends Activity {
                 float base = rowRect.centerY() + Ui.halfCap(rowLabel);
                 c.drawText(labels[from + i], rowRect.left + 30 * k, base, rowLabel);
                 float right = rowRect.right - 30 * k;
-                if (!keys && !locked && from + i == WATCH_ROW) {
+                if (screen == HOME_SETTINGS && !locked && from + i == WATCH_ROW) {
                     float cw = Symbols.width(getContext(), "chevron_right", 22 * k);
                     Symbols.draw(getContext(), c, "chevron_right", right - cw / 2, rowRect.centerY(), 22 * k,
                             blend(watchOff ? 0x33FFFFFF : 0x66FFFFFF, watchOff ? 0x331C1C1E : 0x991C1C1E, f));
@@ -2565,6 +2618,30 @@ public class SettingsActivity extends Activity {
                 activatePower();
             } else if (screen == PICKS && focus == traktRow()) {
                 traktOk();
+                invalidate();
+                return;
+            } else if (screen == PICKS && focus == watchedRow()) {
+                Prefs.setSaverTraktWatched(!Prefs.saverTraktWatched());
+                invalidate();
+                return;
+            } else if (screen == PICKS && focus == bgTimingRow()) {
+                stepBgMinutes(1);
+                invalidate();
+                return;
+            } else if (screen == PICKS && focus == kenBurnsRow()) {
+                Prefs.setKenBurns(!Prefs.kenBurns());
+                invalidate();
+                return;
+            } else if (screen == PICKS && focus == vignetteRow()) {
+                Prefs.setVignette(!Prefs.vignette());
+                invalidate();
+                return;
+            } else if (screen == PICKS && focus == breathingGlowRow()) {
+                Prefs.setBreathingGlow(!Prefs.breathingGlow());
+                invalidate();
+                return;
+            } else if (screen == PICKS && focus == weatherOverlayRow()) {
+                Prefs.setWeatherOverlay(!Prefs.weatherOverlay());
                 invalidate();
                 return;
             } else if (screen == PICKS) {

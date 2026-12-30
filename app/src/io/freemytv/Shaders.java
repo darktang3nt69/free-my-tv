@@ -292,12 +292,12 @@ final class Shaders {
         }
     }
 
-    // Sky phases through the day.
-    private static final int[] NIGHT = {0x070B1E, 0x16225A, 0x4B2F8F};
-    private static final int[] DAWN = {0x24183F, 0xE89A55, 0xF6D59A};
-    private static final int[] DAY = {0x1E57C8, 0x4FB9EC, 0x9EE2EE};
-    private static final int[] SUNSET = {0x2E1650, 0xE2546C, 0xF39A4F};
-    private static final int[] DUSK = {0x10173A, 0x36348A, 0x8A4BB0};
+    // Sky phases through the day. Neon cyberpunk fork: every phase stays within the magenta/violet/cyan family.
+    private static final int[] NIGHT = {0x05040F, 0x1A0B3D, 0x5C21A8};
+    private static final int[] DAWN = {0x1F0A3A, 0xB23BD9, 0x6BEAF2};
+    private static final int[] DAY = {0x150A33, 0xC23BE0, 0x4FF0E8};
+    private static final int[] SUNSET = {0x1A0A40, 0xE23B9C, 0xF25FD0};
+    private static final int[] DUSK = {0x0D0828, 0x5A1FA0, 0xB03BE0};
 
     /**
      * Palette for the sun's current position at your location. Uses the sunrise and sunset times from the last weather

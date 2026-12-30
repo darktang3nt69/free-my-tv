@@ -55,8 +55,6 @@ before you do it, and let them do the taps on the TV.
    Without a key everything works except the picks and their photos on the screensaver (photos they send themselves
    still show).
    The same goes for the optional `watchmode_key` (free, watchmode.com; makes picks open the title's page): theirs, secret, only in `config.properties`, or sent to the TV in Home Settings > Watchmode key.
-   And for `plex_url` and `plex_token` (Google TV only; their Plex server's newest titles join the picks): the token opens
-   their Plex account, so suggest a Plex Home managed user's (the README says how), and it goes only in `config.properties`.
    The optional Immich key (with `immich_server`, their own Immich server: My Photos come from it) is even more theirs:
    it opens their photos, so it never goes in `config.properties` or the APK. They send it in their own terminal with
    `python3 tools/send_key.py <IP> immich_api_key` (Android 9+), which asks for it without showing it (yours can't
@@ -157,7 +155,7 @@ Developer Mode; Samsung's home screen stays. Two ways:
 - **The release, no tools:** TizenBrew Installer (github.com/reisxd/TizenBrewInstaller) installs the latest GitHub
   release when they type `simbasjungles/free-my-tv`, and on 2023+ TVs signs it with their Samsung account. That build
   has no TMDB key built in (they type theirs in *Home Settings* → *TMDB key*) and takes the city from the TV's time
-  zone. Walk them through the README's steps.
+  zone. Walk them through the steps in the original project's README.
 - **Their own build** (their city, their TMDB key), below.
 
 1. **Ask** for the TV's IP address and their city, if they didn't say.
@@ -344,8 +342,8 @@ entries; its system pieces are in `PROTECTED`. USB debugging opens ADB on 5555 t
   *Original* revokes it with `pm revoke`. Watch Next pictures load from the TV (`content://`, `android.resource://`) and
   from the https addresses the apps themselves left there (Netflix and JioHotstar do, #174), only through `NetPicture`:
   https, no host on the TV or the home network (redirects checked hop by hop), `image/*`, 4 MB, 10 s, and errors that
-  never carry the address. Nothing else may be fetched from an address another app wrote. Besides those, the app talks only to TMDB, Open-Meteo, Binance, Watchmode (with a `watchmode_key`), your Plex
-  server (with a `plex_url`), your Immich server (with `immich_server` and its key), Trakt (with a `trakt_client_id`,
+  never carry the address. Nothing else may be fetched from an address another app wrote. Besides those, the app talks only to TMDB, Open-Meteo, Binance, Watchmode (with a `watchmode_key`),
+  your Immich server (with `immich_server` and its key), Trakt (with a `trakt_client_id`,
   once the person signs in on the TV) and GitHub's releases (Updates): new sources (such as Stremio) must not add
   network calls without the owner's OK.
 - Trakt (`Trakt`, Google TV only) needs the person's own API app: `trakt_client_id` (the Client ID only: device code

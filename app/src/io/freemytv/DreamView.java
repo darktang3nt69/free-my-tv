@@ -31,7 +31,7 @@ import java.util.concurrent.Executors;
 
 /**
  * The screensaver, in the same style as the home screen:
- *  - the recommendations' photos in full screen, one every 30 s, with a slow zoom and pan (the "Ken Burns" effect of
+ *  - your photos, or the pictures of what you watched, in full screen, one every 30 s, with a slow zoom and pan (the "Ken Burns" effect of
  *    the Apple TV photos) and a crossfade between them; each photo is loaded 10% larger than the screen, so the zoom
  *    never upscales it;
  *  - top right, like the iPhone lock screen: the date with the weather, the big Liquid Glass clock (the photo shows
@@ -147,7 +147,6 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
             playing.start();   // the listener allowed after the screensaver started (a no-op once watching)
             data.refreshIfStale();
             recs.refreshIfStale();
-            recs.prefetchAll();
             dirty = true;
             chromeDirty = true;
             prepareNext();
@@ -190,7 +189,6 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
         recs.addListener(this);
         data.refreshIfStale();
         recs.refreshIfStale();
-        recs.prefetchAll();
         Photos.importInbox(getContext(), () -> { if (running) prepareNext(); });
         prepareNext();
         handler.postDelayed(tick, 60_000);
@@ -282,9 +280,11 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
 
     // MARK: - Photos
 
-    /** Your photos when they are on, otherwise the picks'. */
+    /** Your photos when they're on, unless "Screensaver: watched" is and there's something to show; else what you watched. */
     private List<Recs.Pick> photos() {
-        return Photos.on(getContext()) ? Photos.picks(getContext()) : recs.showcase();
+        List<Recs.Pick> watched = recs.showcaseWatched();
+        return Photos.on(getContext()) && (!Prefs.saverTraktWatched() || watched.isEmpty())
+                ? Photos.picks(getContext()) : watched;
     }
 
     /** Loads the next photo in the background (one at a time); once ready, it comes in at the right moment. */
@@ -492,6 +492,25 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
         }
         drawGlass(canvas, first, e);
         drawCaptions(canvas, up);
+        drawScanlines(canvas);
+    }
+
+    private android.graphics.Shader scanlineShader;
+    private final Paint scanlinePaint = new Paint();
+
+    /** Neon cyberpunk fork: same thin scanline texture as the home screen, over the whole screensaver. */
+    private void drawScanlines(Canvas c) {
+        if (scanlineShader == null) {
+            Bitmap line = Bitmap.createBitmap(1, 4, Bitmap.Config.ALPHA_8);
+            line.setPixel(0, 0, 0x40000000);
+            line.setPixel(0, 1, 0);
+            line.setPixel(0, 2, 0);
+            line.setPixel(0, 3, 0);
+            scanlineShader = new android.graphics.BitmapShader(line, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+            scanlinePaint.setShader(scanlineShader);
+            scanlinePaint.setColor(0xFF000000);
+        }
+        c.drawRect(0, 0, w, h, scanlinePaint);
     }
 
     /** What an app is playing, cut to fit the corner and the bottom line: once per title, not while recording. */
@@ -757,7 +776,8 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
                     .setIncludePad(false).build();
             float originY = titleBase - t.getLineBaseline(t.getLineCount() - 1);
             float capTop = originY + t.getLineBaseline(0) - Ui.cap(titlePaint);
-            c.drawText(Recs.periodLabel(), x, capTop - 30 * k, labelPaint);
+            String watched = Recs.watchedLabel(s.pick.watchedAt);
+            if (!watched.isEmpty()) c.drawText("WATCHED " + watched.toUpperCase(Ui.locale()), x, capTop - 30 * k, labelPaint);
             c.save();
             c.translate(x - Ui.leftBearing(titlePaint, title), originY);
             t.draw(c);

@@ -38,13 +38,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Home screen picks ("This morning / afternoon / tonight"): what's trending this week plus recent releases, only from
- * the streaming apps installed on the TV (Netflix, Prime Video, Disney+, Max, Apple TV, Okko, Hulu, Paramount+, Peacock,
- * Globoplay...), via TMDB (an open movie database that knows what streams where in each country). 3 per hour, or up to 6 (Home Settings).
- * "Watch" opens the service's app.
+ * What you've watched on Trakt, newest first: the home screen's cards and background, and the screensaver. TMDB (with
+ * the person's own free key) gives each title's picture, genre and the TV app it streams on, asked once and kept on disk.
  *
- * Each person uses their own free TMDB key: given on the TV (Home Settings > TMDB key, which the APK on GitHub's
- * releases needs), else config.properties' "tmdb_key", built into the app. It never goes to the log.
+ * The key is given on the TV (Home Settings > TMDB key) or is config.properties' "tmdb_key". It never goes to the log.
  */
 final class Recs {
     static final class Pick {
@@ -54,7 +51,7 @@ final class Recs {
         String link;            // opens the title in its app (looked up with Watchmode), or null: the app's home
         String servicePkg;      // open_in_stremio/-_nuvio: the TV's own app it streams on (pkg is then Stremio's or Nuvio's)
         String tag;             // Trakt: "Up next: S2 E5", "On your watchlist"…, first in the meta; else null
-        int mine;               // Trakt: PROGRESS, LIKED (watchlist, recommended) or 0 (TMDB's)
+        String watchedAt;       // Trakt watched-history ISO timestamp, for the ambient background's title label; else null
         boolean detailed;
         java.io.File photo;     // one of your own photos (Photos): no title, no caption
     }
@@ -68,25 +65,13 @@ final class Recs {
 
     /** The backdrops: on a 720p UI, TMDB's 1280-wide copy shows the same and is lighter to download and decode. */
     private static final String IMAGES = "https://image.tmdb.org/t/p/" + (Backdrop.W <= 1280 ? "w1280" : "original");
-    private static final String POSTERS = "https://image.tmdb.org/t/p/w500";
-    /** TMDB's Animation genre (movies and shows: cartoons and anime), left out with Picks > Cartoons and anime off. */
-    private static final int ANIMATION = 16;
-    private static final long LIST_EVERY = 6 * 3600_000L;
-    /** How often Trakt is asked whether the account changed (marked watched, the watchlist): one small request. */
-    private static final long TRAKT_EVERY = 10 * 60_000L;
-    /** Bump when what is saved for each title changes (the saved list is discarded and fetched again). */
-    private static final int CACHE_VERSION = 6;   // 6: lists of up to POOL + TRAKT_MAX
-    /** TMDB's titles in the list (trending, then the new releases), as on main. */
+    private static final String POSTERS = "https://image.tmdb.org/t/p/w500";   // the lists are kept on disk and read again once a day
+    /** Bump when what `cache` holds changes (it's cleared). */
+    private static final int CACHE_VERSION = 7;   // 7: only Watchmode's links; the trending list is gone
+    /** The newest titles kept ready with their pictures, for the cards and the screensaver. */
     private static final int POOL = 24;
-    /** Trakt's titles in the list: about what the tabs show of them (now(): up to 2 in 5 in progress, 3 in 5 liked). */
-    private static final int TRAKT_MAX = MAX_CARDS;
-    /** By subscription, with ads (Pluto TV) or free: never rent or buy. */
-    private static final String WATCH_TYPES = "flatrate%7Cads%7Cfree";
     /** Images kept on disk: a backdrop and a poster for every title the list can hold. */
-    private static final int FILES = 2 * (POOL + TRAKT_MAX);
-    /** Pick.mine: what they're in the middle of, and what they'd like (watchlist, Trakt's recommendations). */
-    private static final int PROGRESS = 1, LIKED = 2;
-    private static final int MANHA = 0, TARDE = 1, NOITE = 2;
+    private static final int FILES = 2 * (POOL + MAX_CARDS) + 2 * POOL;   // a backdrop and a poster each, plus the background's
     /** Service name on TMDB (part of the name, lowercase) → TV app (HomeApps key, package). */
     private static final String[][] SERVICES = {
         {"netflix", "netflix", "com.netflix.ninja"},
@@ -167,13 +152,9 @@ final class Recs {
         SERVICE_NAME.put("premier", "Premier");
         SERVICE_NAME.put("amediateka", "Амедиатека");
         SERVICE_NAME.put("wink", "Wink");
-        SERVICE_NAME.put("plex", "Plex");
     }
     /** Country for "what streams where" (config.properties "tmdb_region", e.g. US, GB, BR). */
     static final String REGION = Place.region();
-    /** The errors the settings say in words: TMDB lists none of the TV's apps in REGION, or the TV has none we know. */
-    static final String NO_APPS = "none of the TV's streaming services are on TMDB";
-    static final String NO_KNOWN_APPS = "none of the TV's streaming apps can give picks";
 
     private static Recs instance;
 
@@ -196,49 +177,46 @@ final class Recs {
     private final Context context;
     private final SharedPreferences cache;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    // The image wanted on screen now: on `io` it would wait out a whole Trakt sync, minutes of blank background.
+    private final ExecutorService imageIo = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<Listener> listeners = new ArrayList<>();
     private final Map<String, Poster> posters = new LinkedHashMap<>();   // narrow-card portraits, same keys as images
-    private final Map<String, Backdrop> images = new LinkedHashMap<>(16, 0.75f, true);   // this hour's, built and ready to draw
+    private final Map<String, Backdrop> images = new LinkedHashMap<>(16, 0.75f, true);   // the cards', built and ready to draw
     private final java.util.Set<String> pending = new java.util.HashSet<>();
-    private volatile List<Pick> picks = new ArrayList<>();
-    private volatile int period = -1;
-    private volatile long listAt;
-    private volatile boolean fetching;
-    private volatile String error = "";
+    // Neon cyberpunk fork: everything watched on Trakt, newest first. Only Trakt's own data (id, title, date) until a
+    // title's turn on screen comes: then its details and picture are fetched (ambient). Kept on disk (watchedFile), so
+    // the background is there right after a start.
+    private volatile List<Pick> traktWatched = new ArrayList<>();
+    /** The same titles, one per franchise, shuffled: the home screen background's rotation. */
+    private volatile List<Pick> ambientPool = new ArrayList<>();
+    /** Ready for the home screen's background: the one showing and the next. */
+    private final Map<String, Backdrop> ambient = new LinkedHashMap<>(4, 0.75f, true);
+    private volatile String watchedStamp = "";   // "day|account|language" traktWatched was read for; another one reads it again
+    private volatile boolean cardsTried;    // the newest titles' pictures were asked for since the cards want them
+    private volatile int totalWatchedCount, totalWatchedThisYear;
+    private volatile int totalMovies, totalMoviesThisYear, totalShows, totalShowsThisYear, totalEpisodes, totalEpisodesThisYear;
+    private volatile long traktWatchedAt;   // the last try
+    private volatile boolean traktWatchedFetching;
+    private static final long TRAKT_WATCHED_RETRY = 10 * 60_000L;
     private volatile boolean light;     // light design: builds only the cards (all three tabs' cards fit in memory)
-    private volatile long failedAt, keyStamp, traktStamp, linkRetryAt;
-    private volatile String listLanguage = "";   // language used for the saved titles, genres and texts
-    private volatile String traktActivity = "";  // Trakt's last change when the picks were fetched
-    private volatile long traktCheckedAt;
+    private volatile long linkRetryAt;
+    private volatile long loadedAt;   // the saved watched list's time, where this process has no Trakt
 
     private Recs(Context c) {
         context = c;
         cache = c.getSharedPreferences("recs", Context.MODE_PRIVATE);
-        byName = readByName(c);
         if (cache.getInt("version", 0) != CACHE_VERSION) cache.edit().clear().putInt("version", CACHE_VERSION).apply();
-        try {
-            String saved = cache.getString("picks", null);
-            if (saved != null) picks = parse(new JSONArray(saved));
-            period = cache.getInt("period", -1);
-            listAt = cache.getLong("listAt", 0);
-            listLanguage = cache.getString("language", cache.getBoolean("english", false) ? "en" : "pt");
-            keyStamp = cache.getLong("keyStamp", 0);
-            traktStamp = cache.getLong("traktStamp", 0);
-            traktActivity = cache.getString("traktActivity", "");
-        } catch (Exception ignored) {
-        }
-        // Right after the TV starts, the first fetch runs before the Wi-Fi is up and fails, which would hold the old
-        // picks for the 10 minutes after a failure: as soon as the network comes, try again.
+        if (Trakt.available()) io.execute(this::loadWatched);
+        // Right after the TV starts, the first read runs before the Wi-Fi is up and fails: try again as the network comes.
         try {
             ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
             if (cm != null) cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) {
-                    if (failedAt == 0) return;
-                    failedAt = 0;   // the next screen to show fetches at once
+                    traktWatchedAt = 0;
+                    cardsTried = false;
                     main.postDelayed(() -> {
                         if (listeners.isEmpty()) return;   // nothing showing: no downloads under another app
-                        AppLog.w("recommendations: network up, fetching again");
                         refreshIfStale();
                     }, 2000);   // the routes and DNS settle just after
                 }
@@ -322,87 +300,15 @@ final class Recs {
         }
     }
 
-    /** Last fetch, for the settings screen: {count, error, at}. Written by the home screen (another process). */
-    static JSONObject status(Context c) {
-        File f = new File(c.getFilesDir(), "recs-status.json");
-        if (!f.exists() || !hasKey(c)) return new JSONObject();
-        try (FileInputStream in = new FileInputStream(f)) {
-            return new JSONObject(read(in));
-        } catch (Exception e) {
-            return new JSONObject();
-        }
-    }
-
-    private void writeStatus() {
-        try (FileOutputStream out = new FileOutputStream(new File(context.getFilesDir(), "recs-status.json"))) {
-            out.write(new JSONObject().put("count", picks.size()).put("error", error).put("at", System.currentTimeMillis())
-                    .toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {
-        }
-    }
-
-    String error() { return error; }
-
-    static String periodLabel() {
-        int p = period(System.currentTimeMillis());
-        return p == MANHA ? Ui.tr("THIS MORNING") : p == TARDE ? Ui.tr("THIS AFTERNOON") : Ui.tr("TONIGHT");
-    }
-
-    private static int period(long now) {
-        Calendar cal = Calendar.getInstance();
-        cal.setTimeInMillis(now);
-        int hour = cal.get(Calendar.HOUR_OF_DAY);
-        return hour >= 5 && hour < 12 ? MANHA : hour >= 12 && hour < 18 ? TARDE : NOITE;
-    }
-
-    /** This hour's picks (the first is the featured one; the arrows switch to the others). */
-    List<Pick> now() {
-        return now(null);
-    }
-
-    /** This hour's Prefs.cards(), movies only ("movie") or shows only ("tv"); null = both (the home screen tabs). */
+    /** The cards: what you've watched, newest first ("movie", "tv", or null for both), with a picture on disk. */
     List<Pick> now(String kind) {
         List<Pick> out = new ArrayList<>();
-        if (!hasKey(context)) return out;    // no TMDB key: no recommendations
-        List<Pick> progress = new ArrayList<>(), liked = new ArrayList<>(), list = new ArrayList<>();
-        Map<String, Boolean> have = new HashMap<>();   // one look per app, not per title (this runs every 15 s)
-        for (Pick p : picks) {
-            if ((kind == null || kind.equals(p.kind))
-                    && (!p.detailed || (p.pkg != null && have.computeIfAbsent(p.pkg, this::installed)
-                    && (p.servicePkg == null || have.computeIfAbsent(p.servicePkg, this::installed))))) {   // app missing or switched off: skip
-                (p.mine == PROGRESS ? progress : p.mine == LIKED ? liked : list).add(p);
-            }
-        }
-        long hour = System.currentTimeMillis() / 3600_000L;
-        // Trakt first: what they're in the middle of (as Trakt orders it), up to 2 in 5 cards, then their watchlist and
-        // Trakt's recommendations, up to 3 in 5 with those; then TMDB's. A new set each hour; Trakt's fill the rest when
-        // TMDB's run short. Never two from the same franchise ("Law & Order" and "Law & Order: Special…").
-        int cards = Prefs.cards();
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        take(out, seen, progress, 0, Math.max(1, cards * 2 / 5));
-        take(out, seen, liked, hour * cards, Math.max(2, cards * 3 / 5));
-        take(out, seen, list, hour * cards, cards);
-        take(out, seen, progress, 0, cards);
-        take(out, seen, liked, hour * cards, cards);
+        for (Pick p : traktWatched) if ((kind == null || kind.equals(p.kind)) && hasImage(p)) out.add(p);
         return out;
     }
 
-    /** Up to `max` in `out`, starting `start` into `from` (wrapping around), one per franchise. */
-    private static void take(List<Pick> out, java.util.Set<String> seen, List<Pick> from, long start, int max) {
-        boolean plex = false;
-        for (Pick p : out) plex |= p.id < 0;
-        for (int i = 0; i < from.size() && out.size() < max; i++) {
-            Pick p = from.get((int) ((start + i) % from.size()));
-            if (p.id < 0 && plex) continue;   // a Plex title is the surprise: one per tab, not the movie and the show together
-            if (seen.add(franchise(p.title))) {
-                out.add(p);
-                plex |= p.id < 0;
-            }
-        }
-    }
-
     /** "Law & Order: Special Victims Unit" → "law & order" (what comes before ":" or " - "). */
-    private static String franchise(String title) {
+    static String franchise(String title) {
         String t = title == null ? "" : title.toLowerCase(Locale.ROOT);
         int cut = t.indexOf(':');
         if (cut < 0) cut = t.indexOf(" - ");
@@ -414,96 +320,10 @@ final class Recs {
         return p == null || p.app == null ? "" : name(p.app);
     }
 
-    /**
-     * Services SERVICES doesn't know, found by name: a TMDB service in REGION named like a TV app ("Oldflix"). As SERVICES
-     * rows {plain TMDB name, key = package, package, app name}, from the last list (recs-services.json, which the settings
-     * read in another process). They start off in Picks from.
-     */
-    private static volatile List<String[]> byName = new ArrayList<>();
-
-    /** Not by name: Plex's TMDB entry is its free catalogue, not the person's library (#135); YouTube would join on almost every TV. */
-    private static final Set<String> NOT_BY_NAME = new HashSet<>(Arrays.asList("plex", "youtube"));
-
-    /** hasTitles' answers for a day, by provider (only on `io`): a TV without the known services lists again every 10 minutes. */
-    private final Map<Integer, Boolean> titlesKnown = new HashMap<>();
-    private long titlesAt;
-
     private static String name(String key) {
         String known = SERVICE_NAME.get(key);
         if (known != null) return known;
-        for (String[] s : byName) if (s[1].equals(key)) return s[3];
         return "";
-    }
-
-    /** "Oldflix" and "OLDFLIX", "Claro video" and "Claro Vídeo": compared without case, accents or punctuation, in any script. */
-    static String plain(String name) {
-        String n = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKD).replaceAll("\\p{M}", "");
-        return n.toLowerCase(Locale.ROOT).replace("+", " plus").replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
-    }
-
-    private static List<String[]> readByName(Context c) {
-        List<String[]> out = new ArrayList<>();
-        try (FileInputStream in = new FileInputStream(new File(c.getFilesDir(), "recs-services.json"))) {
-            JSONArray a = new JSONArray(read(in));
-            for (int i = 0; i < a.length(); i++) {
-                JSONArray s = a.getJSONArray(i);
-                out.add(new String[] {s.getString(0), s.getString(1), s.getString(2), s.getString(3)});
-            }
-        } catch (Exception ignored) {   // none found yet
-        }
-        return out;
-    }
-
-    /** Through a temporary file per process (the screensaver has its own Recs on Android 11 to 12L): the settings read it. */
-    private void writeByName(List<String[]> found) {
-        JSONArray a = new JSONArray();
-        for (String[] s : found) a.put(new JSONArray(Arrays.asList(s)));
-        File tmp = new File(context.getFilesDir(), "recs-services." + android.os.Process.myPid() + ".tmp");
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(a.toString().getBytes(StandardCharsets.UTF_8));
-            out.getFD().sync();
-        } catch (IOException e) {
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
-            return;
-        }
-        //noinspection ResultOfMethodCallIgnored
-        tmp.renameTo(new File(context.getFilesDir(), "recs-services.json"));
-    }
-
-    /**
-     * Whether a title's own list has the service by subscription, with ads or free. /discover alone can't say: it matches the service and
-     * the type separately, so a store that only rents a title also comes back when someone else streams it.
-     */
-    private boolean hasTitles(int provider) {
-        long now = System.currentTimeMillis();
-        if (now - titlesAt > 24 * 3600_000L || now < titlesAt) {
-            titlesKnown.clear();
-            titlesAt = now;
-        }
-        Boolean known = titlesKnown.get(provider);
-        if (known != null) return known;
-        try {
-            boolean found = false;
-            for (String kind : new String[] {"movie", "tv"}) {
-                JSONArray titles = get("/discover/" + kind + "?language=" + lang() + "&watch_region=" + REGION + "&with_watch_monetization_types=" + WATCH_TYPES
-                        + "&include_adult=false&sort_by=popularity.desc&with_watch_providers=" + provider).getJSONArray("results");
-                for (int i = 0; i < titles.length() && i < 5 && !found; i++) {
-                    JSONObject br = get("/" + kind + "/" + titles.getJSONObject(i).getInt("id") + "/watch/providers?language=" + lang())
-                            .getJSONObject("results").optJSONObject(REGION);
-                    for (String type : new String[] {"flatrate", "ads", "free"}) {
-                        JSONArray list = br == null ? null : br.optJSONArray(type);
-                        for (int j = 0; list != null && j < list.length(); j++) found |= list.getJSONObject(j).optInt("provider_id") == provider;
-                    }
-                }
-                if (found) break;
-            }
-            titlesKnown.put(provider, found);
-            return found;
-        } catch (Exception e) {   // not kept: the next list asks again
-            AppLog.w("recs: titles of service " + provider + ": " + e.getMessage());
-        }
-        return false;
     }
 
     /** The pick's ready backdrop (or null: builds it in the background and notifies when it's ready). */
@@ -515,7 +335,7 @@ final class Recs {
             if (b != null) return b;
             if (!pending.add(key)) return null;
         }
-        io.execute(() -> {
+        imageIo.execute(() -> {
             try {
                 loadImage(p);
             } finally {
@@ -533,76 +353,21 @@ final class Recs {
         return new File(new File(context.getCacheDir(), "recs"), p.backdrop.replace("/", ""));
     }
 
-    /** With a key: fetches the list if stale or the time of day (morning/afternoon/night) changed; then the details. */
+    /** Called when a screen shows and every 15 s: reads the day's Trakt history if it isn't here yet. */
     void refreshIfStale() {
-        if (!hasKey(context) || fetching) return;
-        long now = System.currentTimeMillis();
-        long stamp = sourceStamp();   // a new key, country, animation choice or installed streaming-app set refetches
-        boolean newKey = stamp != keyStamp;
-        // Signing in or out of Trakt fetches the list again, judged only in :home: the screensaver's process on Android
-        // 11 to 12L has no Trakt, and must not take the saved list for another account's.
-        long trakt = Trakt.available() ? Trakt.stamp(context) : traktStamp;
-        boolean newTrakt = trakt != traktStamp;
-        long sinceFail = now - failedAt;    // negative = the clock went back: don't wait
-        if (!newKey && !newTrakt && failedAt != 0 && sinceFail >= 0 && sinceFail < 10 * 60_000L) return;
-        int p = period(now);
-        boolean stale = newKey || p != period || now - listAt > LIST_EVERY || now < listAt || picks.isEmpty()
-                || !listLanguage.equals(Ui.language);
-        boolean missing = false;
-        for (Pick pick : wanted()) missing |= !pick.detailed || !hasImage(pick) || needsLink(pick);
-        boolean checkTrakt = !stale && !newTrakt && Trakt.signedIn(context) && (now - traktCheckedAt > TRAKT_EVERY || now < traktCheckedAt);
-        if (!stale && !missing && !checkTrakt && !newTrakt) return;
-        keyStamp = stamp;
-        traktStamp = trakt;
-        fetching = true;
-        if (checkTrakt) traktCheckedAt = now;
+        if (Trakt.available()) refreshTraktWatchedIfDue();
+        else reloadWatched();
+    }
+
+    /** The screensaver's own process (Android 11 to 12L) has no Trakt: it reads what the home screen saved. */
+    private void reloadWatched() {
+        long saved = watchedFile().lastModified();   // 0: signed out, the file is gone
+        if (saved == loadedAt) return;
+        loadedAt = saved;
         io.execute(() -> {
-            try {
-                boolean list = stale || newTrakt;
-                if (checkTrakt) {
-                    try {
-                        String activity = Trakt.activity(context);
-                        if (!activity.isEmpty() && !activity.equals(traktActivity)) {
-                            AppLog.w("trakt: the account changed, fetching the picks again");
-                            list = true;
-                        }
-                    } catch (Exception e) {
-                        AppLog.w("trakt activity: " + e.getMessage());
-                    }
-                }
-                if (list) {
-                    // Only the Trakt account changed: the titles already in the list keep their details.
-                    Map<String, Pick> known = new HashMap<>();
-                    if (!stale) for (Pick k : picks) if (k.detailed) known.put(key(k), k);
-                    fetchList(p, known);
-                }
-                // One failing title doesn't stop the others; whatever has no app on the TV is not downloaded.
-                int failures = 0, tried = 0;
-                String last = "";
-                for (Pick pick : wanted()) {
-                    tried++;
-                    try {
-                        if (!pick.detailed) fetchDetails(pick);
-                        if (pick.pkg != null) download(pick);
-                    } catch (Exception e) {
-                        failures++;
-                        last = e.getMessage() == null ? e.toString() : e.getMessage();
-                    }
-                    findLink(pick);
-                }
-                save();
-                if (tried > 0 && failures == tried) throw new IOException(last);
-                error = "";
-                failedAt = 0;
-            } catch (Exception e) {
-                error = e.getMessage() == null ? e.toString() : e.getMessage();
-                failedAt = System.currentTimeMillis();
-                AppLog.w("recommendations: " + error);
-            } finally {
-                fetching = false;
-                writeStatus();
-                notifyListeners();
-            }
+            if (saved == 0) setWatched(new ArrayList<>());
+            else loadWatched();
+            notifyListeners();
         });
     }
 
@@ -617,20 +382,12 @@ final class Recs {
     }
 
     /**
-     * Screensaver: the picks with an app on the TV and an image already on disk, starting with this hour's (the
-     * featured one first), never two from the same franchise.
+     * The screensaver's slides: newest first, only titles whose picture is on disk, one per franchise.
      */
-    List<Pick> showcase() {
+    List<Pick> showcaseWatched() {
         List<Pick> out = new ArrayList<>();
-        if (!hasKey(context)) return out;
         java.util.Set<String> seen = new java.util.HashSet<>();
-        for (Pick p : wanted()) if (hasImage(p) && seen.add(franchise(p.title))) out.add(p);
-        Map<String, Boolean> have = new HashMap<>();
-        for (Pick p : picks) {
-            if (p.detailed && p.pkg != null && have.computeIfAbsent(p.pkg, this::installed) && hasImage(p)
-                    && (p.servicePkg == null || have.computeIfAbsent(p.servicePkg, this::installed))
-                    && seen.add(franchise(p.title))) out.add(p);
-        }
+        for (Pick p : traktWatched) if (hasImage(p) && seen.add(franchise(p.title))) out.add(p);
         return out;
     }
 
@@ -639,58 +396,278 @@ final class Recs {
         return hasImage(p) ? imageFile(p) : null;
     }
 
-    /**
-     * While the screensaver is showing: details and image for every pick in the list (not just this hour's), one at a
-     * time in the background, so it has more photos. Not used otherwise.
-     */
-    void prefetchAll() {
-        if (!hasKey(context) || fetching) return;
-        long sinceFail = System.currentTimeMillis() - failedAt;
-        if (failedAt != 0 && sinceFail >= 0 && sinceFail < 10 * 60_000L) return;
-        // The list's titles only up to what prune() keeps: more would be downloaded again every minute.
-        List<Pick> list = picks;
-        List<Pick> todo = new ArrayList<>();
-        for (int i = 0; i < list.size() && i < POOL + TRAKT_MAX; i++) {
-            Pick p = list.get(i);
-            if (!p.detailed || (p.pkg != null && !hasImage(p))) todo.add(p);
+    /** The title for this turn of the home screen's rotation (past those TMDB has no picture for), or null. */
+    Pick ambientAt(long turn) {
+        List<Pick> pool = ambientPool;
+        for (int i = 0; i < pool.size(); i++) {
+            Pick p = pool.get((int) Math.floorMod(turn + i, (long) pool.size()));
+            if (!p.detailed || p.backdrop != null) return p;
         }
-        if (todo.isEmpty()) return;
-        fetching = true;
-        io.execute(() -> {
-            int failures = 0;
-            String last = "";
+        return null;
+    }
+
+    /** The title's background, or null: then its details and picture are fetched and the listeners told. */
+    Backdrop ambient(Pick p) {
+        final String key = key(p);
+        synchronized (images) {
+            Backdrop b = ambient.get(key);
+            if (b != null) return b;
+            if (!pending.add(key)) return null;
+        }
+        imageIo.execute(() -> {
             try {
-                // One failing title (gone from TMDB, an image that won't download) doesn't stop the others.
-                for (Pick p : todo) {
-                    try {
-                        if (!p.detailed) fetchDetails(p);
-                        if (p.pkg != null) download(p);
-                    } catch (Exception e) {
-                        failures++;
-                        last = e.getMessage() == null ? e.toString() : e.getMessage();
+                if (!p.detailed) {
+                    fetchDetails(p);
+                    saveWatched();   // never asked about again
+                }
+                if (p.backdrop != null) {
+                    File f = imageFile(p);
+                    if (!f.exists()) fetchFile(f, (HttpURLConnection) new URL(IMAGES + p.backdrop).openConnection());
+                    //noinspection ResultOfMethodCallIgnored
+                    f.setLastModified(System.currentTimeMillis());   // prune() drops the ones shown longest ago
+                    Backdrop b = Backdrop.make(decode(f, p), true, false, true);
+                    synchronized (images) {
+                        ambient.put(key, b);
+                        while (ambient.size() > 2) ambient.remove(ambient.keySet().iterator().next());
                     }
                 }
-                save();
-                if (failures == todo.size()) {
-                    error = last;
-                    failedAt = System.currentTimeMillis();
-                    AppLog.w("recommendations (screensaver): " + last);
-                }
+            } catch (java.io.FileNotFoundException e) {   // gone from TMDB: the rotation skips it
+                p.detailed = true;
+                p.backdrop = null;
+            } catch (Exception | OutOfMemoryError e) {   // asked again at the home screen's next tick
+                AppLog.w("background \u201c" + p.title + "\u201d: " + e.getMessage());
+                return;
             } finally {
-                fetching = false;
-                notifyListeners();
+                synchronized (images) { pending.remove(key); }
+            }
+            notifyListeners();
+        });
+        return null;
+    }
+
+    /**
+     * Neon cyberpunk fork: reads the watched history once a day (and for another account or language); the rest of the
+     * time it comes from disk. No TMDB here: Trakt sends the titles.
+     */
+    private void refreshTraktWatchedIfDue() {
+        if (!hasKey(context) || traktWatchedFetching || !Trakt.available()) return;
+        if (!Trakt.signedIn(context)) {
+            if (!traktWatched.isEmpty()) {   // signed out: nothing of theirs stays
+                setWatched(new ArrayList<>());
+                watchedStamp = "";
+                //noinspection ResultOfMethodCallIgnored
+                watchedFile().delete();
+            }
+            return;
+        }
+        // The picks' cards and the screensaver show the newest titles straight from disk.
+        boolean cards = Prefs.TOP_PICKS.equals(Prefs.topContent()) || Prefs.saverTraktWatched();
+        if (!cards) cardsTried = false;
+        String stamp = watchedStampNow();
+        boolean old = !stamp.equals(watchedStamp);
+        if (!old && (!cards || cardsTried)) return;
+        long sinceTry = System.currentTimeMillis() - traktWatchedAt;
+        if (old && traktWatchedAt != 0 && sinceTry >= 0 && sinceTry < TRAKT_WATCHED_RETRY) return;
+        traktWatchedFetching = true;
+        io.execute(() -> {
+            try {
+                if (!stamp.equals(watchedStamp)) {   // checked again here: the saved list loads first, on this thread
+                    traktWatchedAt = System.currentTimeMillis();
+                    Trakt.Lists trakt = Trakt.history(context);
+                    Map<String, Pick> known = new HashMap<>();
+                    if (watchedStamp.endsWith("|" + Ui.language)) for (Pick p : traktWatched) known.put(key(p), p);
+                    List<Pick> list = new ArrayList<>();
+                    for (String k : trakt.watchedRecent) {
+                        Pick p = known.get(k);
+                        if (p == null) p = titled(k, trakt.titles.get(k));
+                        p.watchedAt = trakt.watchedAt.get(k);
+                        list.add(p);
+                    }
+                    totalWatchedCount = trakt.totalWatchedRaw;
+                    totalWatchedThisYear = trakt.totalWatchedRawThisYear;
+                    totalMovies = trakt.totalMovies;
+                    totalMoviesThisYear = trakt.totalMoviesThisYear;
+                    totalShows = trakt.totalShows;
+                    totalShowsThisYear = trakt.totalShowsThisYear;
+                    totalEpisodes = trakt.totalEpisodes;
+                    totalEpisodesThisYear = trakt.totalEpisodesThisYear;
+                    setWatched(list);
+                    watchedStamp = stamp;
+                    saveWatched();
+                    AppLog.w("trakt: " + list.size() + " watched, " + ambientPool.size() + " in the background's rotation");
+                    notifyListeners();
+                }
+                if (cards) {
+                    cardsTried = true;
+                    List<Pick> newest = traktWatched;
+                    boolean found = false;
+                    for (int i = 0; i < newest.size() && i < POOL; i++) {
+                        Pick p = newest.get(i);
+                        if (hasImage(p) && !needsLink(p)) continue;
+                        try {
+                            if (!p.detailed) {
+                                fetchDetails(p);
+                                found = true;
+                            }
+                            if (p.backdrop == null) continue;
+                            download(p);
+                            String link = p.link;
+                            findLink(p);
+                            found |= link != p.link;
+                            notifyListeners();
+                        } catch (Exception e) {
+                            AppLog.w("trakt watched image: " + e.getMessage());
+                        }
+                    }
+                    if (found) saveWatched();
+                }
+            } catch (Exception e) {
+                AppLog.w("trakt watched: " + e.getMessage());
+            } finally {
+                traktWatchedFetching = false;
             }
         });
     }
 
-    /** This hour's picks for the TMDB tabs (Explore, Movies, Shows), without repeats. */
-    List<Pick> wanted() {
-        List<Pick> out = new ArrayList<>();
+    private String watchedStampNow() {
+        return day(0) + "|" + Trakt.stamp(context) + "|" + Ui.language;
+    }
+
+    /** A Trakt key ("movie:603") as a pick with only its title: fetchDetails brings the rest. */
+    private static Pick titled(String k, String title) {
+        Pick p = new Pick();
+        p.kind = k.substring(0, k.indexOf(':'));
+        p.id = Integer.parseInt(k.substring(k.indexOf(':') + 1));
+        p.title = title == null ? "" : title;
+        return p;
+    }
+
+    /** The list and what comes from it: the rotation (one per franchise, shuffled the same way every time) and "On this day". */
+    private void setWatched(List<Pick> list) {
+        List<Pick> pool = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
-        for (String kind : new String[] {null, "movie", "tv"}) {
-            for (Pick p : now(kind)) if (seen.add(key(p))) out.add(p);
+        for (Pick p : list) if (p.title.isEmpty() || seen.add(franchise(p.title))) pool.add(p);
+        java.util.Collections.shuffle(pool, new java.util.Random(0xF4EE57));
+        String today = day(0);
+        int thisYear = Integer.parseInt(today.substring(0, 4));
+        Pick anniversary = null;
+        for (Pick p : list) {
+            String at = p.watchedAt;
+            if (at == null || at.length() < 10 || !at.startsWith(today.substring(4), 4) || at.startsWith(today.substring(0, 4))) continue;
+            int years;
+            try {
+                years = thisYear - Integer.parseInt(at.substring(0, 4));
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            anniversary = titled(key(p), p.title);
+            anniversary.watchedAt = at;
+            anniversary.tag = years == 1 ? Ui.tr("1 year ago") : Ui.trf("{n} years ago", "n", years);
+            break;
         }
-        return out;
+        traktWatched = list;
+        ambientPool = pool;
+        onThisDay = anniversary;
+    }
+
+    // Neon cyberpunk fork: the title most recently watched on this month and day of a past year, `tag` saying how long ago.
+    private volatile Pick onThisDay;
+
+    /** Today's "on this day" title, or null (also when TMDB has no picture for it). */
+    Pick onThisDay() {
+        Pick p = onThisDay;
+        return p == null || (p.detailed && p.backdrop == null) || !p.watchedAt.startsWith(day(0).substring(4), 4) ? null : p;
+    }
+
+    /** "2021-03-14T10:00:00.000Z" -> "Mar 14, 2021"; "" on anything that doesn't parse. */
+    static String watchedLabel(String iso) {
+        if (iso == null || iso.length() < 10) return "";
+        try {
+            java.util.Date d = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(iso.substring(0, 10));
+            return new java.text.SimpleDateFormat("MMM d, yyyy", Ui.locale()).format(d);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** `traktWatched` and the totals between starts, with the details found so far. The account's: gone on sign-out. */
+    private File watchedFile() {
+        return new File(context.getFilesDir(), "trakt-watched.json");
+    }
+
+    private synchronized void saveWatched() {
+        if (watchedStamp.isEmpty()) return;
+        File part = new File(watchedFile().getPath() + ".part");
+        try (FileOutputStream out = new FileOutputStream(part)) {
+            JSONArray totals = new JSONArray();
+            for (int n : new int[] {totalWatchedCount, totalWatchedThisYear, totalMovies, totalMoviesThisYear,
+                    totalShows, totalShowsThisYear, totalEpisodes, totalEpisodesThisYear}) totals.put(n);
+            out.write(new JSONObject().put("stamp", watchedStamp).put("totals", totals).put("titles", json(traktWatched))
+                    .toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            AppLog.w("trakt watched, saving: " + e.getMessage());
+            return;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        part.renameTo(watchedFile());
+    }
+
+    /** The last list, shown until a day's new one is read (on `io`). */
+    private void loadWatched() {
+        if (!watchedFile().exists()) return;
+        try (InputStream in = new java.io.FileInputStream(watchedFile())) {
+            JSONObject o = new JSONObject(read(in));
+            String stamp = o.getString("stamp");
+            if (Trakt.available() && !stamp.endsWith("|" + Trakt.stamp(context) + "|" + Ui.language)) return;
+            List<Pick> list = parse(o.getJSONArray("titles"));
+            for (Pick p : list) {
+                p.detailed &= !p.backdrop.isEmpty();   // without a picture last time: TMDB may have one by now
+                if (!p.detailed) p.backdrop = null;
+            }
+            JSONArray totals = o.getJSONArray("totals");
+            totalWatchedCount = totals.getInt(0);
+            totalWatchedThisYear = totals.getInt(1);
+            totalMovies = totals.getInt(2);
+            totalMoviesThisYear = totals.getInt(3);
+            totalShows = totals.getInt(4);
+            totalShowsThisYear = totals.getInt(5);
+            totalEpisodes = totals.getInt(6);
+            totalEpisodesThisYear = totals.getInt(7);
+            setWatched(list);
+            watchedStamp = stamp;
+            notifyListeners();
+        } catch (Exception e) {
+            AppLog.w("trakt watched, reading: " + e.getMessage());
+        }
+    }
+
+    int totalWatchedCount() {
+        return totalWatchedCount;
+    }
+
+
+    int totalMovies() {
+        return totalMovies;
+    }
+
+    int totalMoviesThisYear() {
+        return totalMoviesThisYear;
+    }
+
+    int totalShows() {
+        return totalShows;
+    }
+
+    int totalShowsThisYear() {
+        return totalShowsThisYear;
+    }
+
+    int totalEpisodes() {
+        return totalEpisodes;
+    }
+
+    int totalEpisodesThisYear() {
+        return totalEpisodesThisYear;
     }
 
     /** Movies and shows are numbered separately on TMDB: a pick is identified by type + number. */
@@ -700,198 +677,6 @@ final class Recs {
 
     private void notifyListeners() {
         main.post(() -> { for (Listener l : new ArrayList<>(listeners)) l.onRecs(); });
-    }
-
-    // MARK: - TMDB
-
-    private void fetchList(int p, Map<String, Pick> known) throws Exception {
-        // Whether a service we know is on the TV (and not hidden): with none, and none found by name, the error says so.
-        boolean any = false;
-        for (String[] s : SERVICES) any |= installed(s[2]);
-        // The services the TV has, by their TMDB ids in your region.
-        Map<Integer, String[]> services = new HashMap<>();
-        JSONArray providers = get("/watch/providers/movie?language=" + lang() + "&watch_region=" + REGION).getJSONArray("results");
-        // The TV's other apps by name: a service SERVICES doesn't know is theirs when the names are the same.
-        Map<String, String[]> apps = new HashMap<>();
-        Set<String> knownPkgs = new HashSet<>();
-        for (String[] s : SERVICES) knownPkgs.add(s[2]);
-        for (String[] app : HomeApps.launchable(context)) {
-            String label = plain(app[1]);
-            if (!label.isEmpty() && !NOT_BY_NAME.contains(label) && !knownPkgs.contains(app[0])) apps.put(label, app);
-        }
-        List<String[]> found = new ArrayList<>();
-        for (int i = 0; i < providers.length(); i++) {
-            JSONObject o = providers.getJSONObject(i);
-            String name = o.optString("provider_name");
-            String[] s = service(name, o.optInt("provider_id"));
-            if (s == null || !SERVICE_NAME.containsKey(s[1])) {
-                String[] app = apps.get(plain(name));
-                // A name that only rents or buys waits until it has titles.
-                s = app != null && hasTitles(o.optInt("provider_id")) ? new String[] {plain(name), app[0], app[0], app[1]} : null;
-                if (s != null) found.add(s);
-            }
-            // serviceOff too: installed() knows only the last list's names, and one found just now starts off.
-            if (s != null && installed(s[2]) && !Prefs.serviceOff(s[1])) services.put(o.getInt("provider_id"), s);
-        }
-        byName = found;
-        writeByName(found);
-        if (services.isEmpty()) throw new IOException(any ? NO_APPS : NO_KNOWN_APPS);
-        // Signed in to Trakt: what they're in the middle of comes first, then their watchlist and Trakt's
-        // recommendations; what they've watched stays out. Trakt failing leaves the picks as they'd be without it.
-        // The list keeps the account it was made with (0: none, and always outside :home), so a list the screensaver's
-        // process made on Android 11 to 12L is fetched again when :home starts with it.
-        long account = Trakt.stamp(context);
-        Trakt.Lists trakt = null;
-        if (account != 0) {
-            try {
-                trakt = Trakt.lists(context);
-            } catch (Exception e) {
-                AppLog.w("trakt: " + e.getMessage());
-            }
-        }
-        final Set<String> watched = trakt == null ? new HashSet<>() : trakt.watched;
-        if (trakt != null) {
-            traktActivity = trakt.activity;
-            traktCheckedAt = System.currentTimeMillis();
-        }
-        StringBuilder ids = new StringBuilder();
-        for (int id : services.keySet()) ids.append(ids.length() == 0 ? "" : "|").append(id);
-        String common = "&language=" + lang() + "&watch_region=" + REGION + "&with_watch_monetization_types=" + WATCH_TYPES + "&include_adult=false"
-                + "&sort_by=popularity.desc&with_watch_providers=" + URLEncoder.encode(ids.toString(), "UTF-8")
-                + (Prefs.hideAnimation() ? "&without_genres=" + ANIMATION : "");
-        // 1. Trending this week (TMDB goes by what people are watching and searching for right now), only what is
-        //    on one of the TV's services: the details say where (and are then ready).
-        List<Pick> hotMovies = new ArrayList<>(), hotShows = new ArrayList<>();
-        for (String kind : new String[] {"movie", "tv"}) {
-            JSONArray hot = get("/trending/" + kind + "/week?language=" + lang()).getJSONArray("results");
-            List<Pick> candidates = new ArrayList<>();
-            for (int i = 0; i < hot.length() && i < 20; i++) add(candidates, hot.getJSONObject(i), kind);
-            for (Pick pick : candidates) {
-                if (watched.contains(key(pick))) continue;
-                try {
-                    if (!reuse(pick, known)) fetchDetails(pick);
-                } catch (Exception e) {
-                    continue;
-                }
-                if (pick.pkg != null) (kind.equals("movie") ? hotMovies : hotShows).add(pick);
-            }
-        }
-        // 2. Recent releases on the TV's services: movies from the past year and shows with a new episode in the
-        //    past 3 months.
-        JSONArray movies = get("/discover/movie?vote_count.gte=30&primary_release_date.gte=" + day(-365)
-                + "&primary_release_date.lte=" + day(0) + common).getJSONArray("results");
-        JSONArray shows = get("/discover/tv?vote_count.gte=20&air_date.gte=" + day(-90) + "&air_date.lte=" + day(0)
-                + common).getJSONArray("results");
-        List<Pick> newMovies = new ArrayList<>(), newShows = new ArrayList<>();
-        for (int i = 0; i < movies.length(); i++) add(newMovies, movies.getJSONObject(i), "movie");
-        for (int i = 0; i < shows.length(); i++) add(newShows, shows.getJSONObject(i), "tv");
-        newMovies.removeIf(x -> watched.contains(key(x)));
-        newShows.removeIf(x -> watched.contains(key(x)));
-        // Services with mostly older titles (free ones like Pluto TV) have few or no new ones: their most popular
-        // fill the rest, so a tab doesn't show empty cards.
-        if (newMovies.size() < MAX_CARDS) {
-            JSONArray more = get("/discover/movie?vote_count.gte=30" + common).getJSONArray("results");
-            for (int i = 0; i < more.length(); i++) add(newMovies, more.getJSONObject(i), "movie");
-        }
-        if (newShows.size() < MAX_CARDS) {
-            JSONArray more = get("/discover/tv?vote_count.gte=20" + common).getJSONArray("results");
-            for (int i = 0; i < more.length(); i++) add(newShows, more.getJSONObject(i), "tv");
-        }
-        // One title of your Plex library per kind (one of the newest 8, another each time the list is made) among the
-        // trending ones: a surprise, not half the row. Its images come now, so a server that sleeps later leaves no gray card.
-        if (plexOn()) {
-            try {
-                long turn = System.currentTimeMillis() / 3600_000L;
-                hotMovies = interleave(hotMovies, withImages(oneOf(plexPicks("movie"), (int) turn)));
-                hotShows = interleave(hotShows, withImages(oneOf(plexPicks("tv"), (int) turn)));
-            } catch (Exception e) {
-                AppLog.w("plex: " + e);
-            }
-        } else if (!Config.PLEX_URL.trim().isEmpty()) {
-            AppLog.w("plex: plex_url must be an https://….plex.direct address (and plex_token set): ignored");
-        }
-        newMovies.removeIf(x -> watched.contains(key(x)));
-        newShows.removeIf(x -> watched.contains(key(x)));
-        List<Pick> progress = new ArrayList<>(), listMovies = new ArrayList<>(), listShows = new ArrayList<>();
-        List<Pick> recMovies = new ArrayList<>(), recShows = new ArrayList<>();
-        if (trakt != null) {
-            // Up to TRAKT_MAX, about what the tabs show: in progress, up to what a tab shows of each kind; then the
-            // watchlist and the recommendations, movies and shows alike. Each title costs a TMDB request, so once
-            // there are enough the rest aren't looked up.
-            int few = MAX_CARDS * 2 / 5, movieCount = 0, showCount = 0;
-            for (Trakt.Progress pr : trakt.progress) {
-                boolean movie = pr.key.startsWith("movie:");
-                if ((movie ? movieCount : showCount) >= few) continue;
-                String tag = pr.season == 0 ? Ui.tr("Continue watching")
-                        : pr.paused ? Ui.trf("Continue: S{s} E{e}", "s", pr.season, "e", pr.episode)
-                        : Ui.trf("Up next: S{s} E{e}", "s", pr.season, "e", pr.episode);
-                if (fromTrakt(pr.key, tag, PROGRESS, progress, known)) {
-                    if (movie) movieCount++;
-                    else showCount++;
-                }
-            }
-            int each = (TRAKT_MAX - progress.size() + 1) / 2;
-            for (String k : trakt.watchlistMovies) if (listMovies.size() < each && !watched.contains(k)) fromTrakt(k, Ui.tr("On your watchlist"), LIKED, listMovies, known);
-            for (String k : trakt.watchlistShows) if (listShows.size() < each && !watched.contains(k)) fromTrakt(k, Ui.tr("On your watchlist"), LIKED, listShows, known);
-            for (String k : trakt.recommendedMovies) if (listMovies.size() + recMovies.size() < each && !watched.contains(k)) fromTrakt(k, Ui.tr("Recommended on Trakt"), LIKED, recMovies, known);
-            for (String k : trakt.recommendedShows) if (listShows.size() + recShows.size() < each && !watched.contains(k)) fromTrakt(k, Ui.tr("Recommended on Trakt"), LIKED, recShows, known);
-            // Only titles on one of the TV's apps show; the log says how many that left.
-            AppLog.w("trakt: " + trakt.progress.size() + " in progress (" + progress.size() + " on the TV's apps), "
-                    + (trakt.watchlistMovies.size() + trakt.watchlistShows.size()) + " on the watchlist (" + (listMovies.size() + listShows.size())
-                    + "), " + (trakt.recommendedMovies.size() + trakt.recommendedShows.size()) + " recommended (" + (recMovies.size() + recShows.size()) + ")");
-        }
-        // Trakt's (in progress, the watchlist, the recommendations), then trending and the new releases; movies and
-        // shows alternating, without repeats, up to POOL of TMDB's.
-        List<Pick> list = new ArrayList<>();
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        for (Pick x : progress) if (seen.add(key(x))) list.add(x);
-        alternate(list, seen, listMovies, listShows, TRAKT_MAX);
-        alternate(list, seen, recMovies, recShows, TRAKT_MAX);
-        int ours = list.size();
-        alternate(list, seen, hotMovies, hotShows, ours + POOL);
-        alternate(list, seen, newMovies, newShows, ours + POOL);
-        if (list.isEmpty()) throw new IOException("TMDB returned no recommendations");
-        picks = list;
-        traktStamp = account;
-        period = p;
-        listAt = System.currentTimeMillis();
-        listLanguage = Ui.language;
-    }
-
-    /** A Trakt title ("movie:603") with its details, added to `out` when it's on one of the TV's services. */
-    private boolean fromTrakt(String k, String tag, int mine, List<Pick> out, Map<String, Pick> known) {
-        Pick p = new Pick();
-        p.kind = k.substring(0, k.indexOf(':'));
-        p.id = Integer.parseInt(k.substring(k.indexOf(':') + 1));
-        p.title = "";
-        p.tag = tag;
-        p.mine = mine;
-        try {
-            if (!reuse(p, known)) fetchDetails(p);
-        } catch (Exception e) {
-            return false;
-        }
-        if (p.pkg == null || p.backdrop == null) return false;
-        out.add(p);
-        return true;
-    }
-
-    /** The details of the same title in the list before (`known`), with this one's tag; false: not there. */
-    private static boolean reuse(Pick p, Map<String, Pick> known) {
-        Pick k = known.get(key(p));
-        if (k == null) return false;
-        p.title = k.title;
-        p.backdrop = k.backdrop;
-        p.poster = k.poster;
-        p.app = k.app;
-        p.pkg = k.pkg;
-        p.servicePkg = k.servicePkg;
-        p.link = k.link;
-        String meta = k.meta == null ? "" : k.meta;
-        if (k.tag != null && meta.startsWith(k.tag)) meta = meta.substring(k.tag.length()).replaceFirst("^ · ", "");
-        p.meta = p.tag == null ? meta : meta.isEmpty() ? p.tag : p.tag + " · " + meta;
-        p.detailed = true;
-        return true;
     }
 
     /** Language of titles and genres (TMDB's "fr-FR", "zh-CN"…); the services come from the region. */
@@ -905,67 +690,11 @@ final class Recs {
         return lang + "-" + Ui.locale().getCountry();
     }
 
-    /** A list of just one of `list`, the one this hour's period points at (empty for an empty list). */
-    private static List<Pick> oneOf(List<Pick> list, int period) {
-        List<Pick> out = new ArrayList<>();
-        if (!list.isEmpty()) out.add(list.get(Math.floorMod(period, list.size())));
-        return out;
-    }
-
-    /** The picks whose backdrop could be downloaded (the poster is a bonus: without it the card crops the backdrop). */
-    private List<Pick> withImages(List<Pick> list) {
-        List<Pick> out = new ArrayList<>();
-        for (Pick pick : list) {
-            try {
-                download(pick);
-                out.add(pick);
-            } catch (IOException e) {
-                AppLog.w("plex image: " + e.getMessage());
-            }
-        }
-        return out;
-    }
-
-    private static List<Pick> interleave(List<Pick> a, List<Pick> b) {
-        List<Pick> out = new ArrayList<>();
-        for (int i = 0; i < Math.max(a.size(), b.size()); i++) {
-            if (i < a.size()) out.add(a.get(i));
-            if (i < b.size()) out.add(b.get(i));
-        }
-        return out;
-    }
-
-    private static void alternate(List<Pick> out, java.util.Set<String> seen, List<Pick> a, List<Pick> b, int max) {
-        for (int i = 0; i < Math.max(a.size(), b.size()) && out.size() < max; i++) {
-            if (i < a.size() && seen.add(key(a.get(i)))) out.add(a.get(i));
-            if (i < b.size() && out.size() < max && seen.add(key(b.get(i)))) out.add(b.get(i));
-        }
-    }
-
     /** The date `offset` days from today, as "2026-10-19" (negative = in the past). */
     private static String day(int offset) {
         Calendar cal = Calendar.getInstance();
         cal.add(Calendar.DAY_OF_YEAR, offset);
         return String.format(Locale.US, "%04d-%02d-%02d", cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH));
-    }
-
-    private static void add(List<Pick> list, JSONObject o, String kind) {
-        String backdrop = o.optString("backdrop_path", "");
-        if (backdrop.isEmpty() || "null".equals(backdrop)) return;
-        if (Prefs.hideAnimation() && animated(o)) return;
-        Pick p = new Pick();
-        p.id = o.optInt("id");
-        p.kind = kind;
-        p.title = o.optString(kind.equals("movie") ? "title" : "name");
-        p.backdrop = backdrop;
-        p.poster = o.isNull("poster_path") ? "" : o.optString("poster_path");
-        list.add(p);
-    }
-
-    private static boolean animated(JSONObject o) {
-        JSONArray genres = o.optJSONArray("genre_ids");
-        for (int i = 0; genres != null && i < genres.length(); i++) if (genres.optInt(i) == ANIMATION) return true;
-        return false;
     }
 
     private static String runtime(int minutes) {
@@ -980,13 +709,14 @@ final class Recs {
     /** Genre, runtime (or seasons) and the service it's on, among the ones the TV has. */
     private void fetchDetails(Pick p) throws Exception {
         JSONObject o = get("/" + p.kind + "/" + p.id
-                + "?language=" + lang() + "&append_to_response=watch/providers,images" + (Config.OPEN_IN_STREMIO ? ",external_ids" : "") + "&include_image_language=null," + Ui.language.replaceAll("-.*", "") + ",en");
+                + "?language=" + lang() + "&append_to_response=watch/providers" + (Config.OPEN_IN_STREMIO ? ",external_ids" : ""));
         p.title = title(p, o);
         String poster = o.optString("poster_path", "");
         if (!poster.isEmpty() && !"null".equals(poster)) p.poster = poster;
-        String best = bestBackdrop(o.optJSONObject("images"));
-        if (best != null) p.backdrop = best;
-        else if (p.backdrop == null && !o.isNull("backdrop_path")) p.backdrop = o.optString("backdrop_path");   // a watchlist title
+        // TMDB's own single curated backdrop_path, not the crowd-uploaded images.backdrops[] array: that array can
+        // hold a mistagged image for the right id (a real title that showed an unrelated courtroom scene, #trakt).
+        String official = o.optString("backdrop_path", "");
+        if (!official.isEmpty() && !"null".equals(official)) p.backdrop = official;
         List<String> parts = new ArrayList<>();
         JSONArray genres = o.optJSONArray("genres");
         if (p.kind.equals("tv")) parts.add(Ui.tr("Series"));
@@ -1062,28 +792,6 @@ final class Recs {
         }
     }
 
-    /**
-     * The title's best backdrop: no text written over it (our own text goes on top of it), the closest to 1920 wide
-     * (larger only costs download, disk and decoding) and, on a tie, the highest rated.
-     */
-    private static String bestBackdrop(JSONObject images) {
-        JSONArray list = images == null ? null : images.optJSONArray("backdrops");
-        String best = null;
-        double bestScore = -1;
-        for (int i = 0; list != null && i < list.length(); i++) {
-            JSONObject b = list.optJSONObject(i);
-            if (b == null || b.optString("file_path", "").isEmpty()) continue;
-            boolean textless = b.isNull("iso_639_1");
-            int width = b.optInt("width");
-            double score = (textless ? 1e7 : 0) + Math.min(width, 1920) * 100 - Math.max(0, width - 1920) + b.optDouble("vote_average", 0);
-            if (score > bestScore) {
-                bestScore = score;
-                best = b.optString("file_path");
-            }
-        }
-        return best;
-    }
-
     /** The SERVICES row for a TMDB name: the installed one first, when a service has more than one package. */
     private String[] service(String name, int providerId) {
         String n = name.toLowerCase(Locale.ROOT);
@@ -1097,7 +805,6 @@ final class Recs {
             if (installed(s[2])) return s;
             if (first == null) first = s;
         }
-        if (first == null) for (String[] s : byName) if (s[0].equals(plain(name))) return s;
         return first;
     }
 
@@ -1108,9 +815,6 @@ final class Recs {
         for (String[] s : SERVICES) {
             if (HomeApps.launchIntent(c.getPackageManager(), s[2]) != null && seen.add(s[1])) out.add(new String[] {s[1], SERVICE_NAME.get(s[1])});
         }
-        for (String[] s : readByName(c)) {
-            if (HomeApps.launchIntent(c.getPackageManager(), s[2]) != null && seen.add(s[1])) out.add(new String[] {s[1], s[3]});
-        }
         return out;
     }
 
@@ -1120,7 +824,6 @@ final class Recs {
      */
     private boolean installed(String pkg) {
         for (String[] s : SERVICES) if (s[2].equals(pkg) && Prefs.serviceOff(s[1])) return false;
-        for (String[] s : byName) if (s[2].equals(pkg) && Prefs.serviceOff(s[1])) return false;
         return HomeApps.launchIntent(context.getPackageManager(), pkg) != null;
     }
 
@@ -1138,18 +841,6 @@ final class Recs {
     /** Nuvio's own page for a title (nuvio://tmdb/movie/603), as the web app sends it to the TV on LG and Samsung. */
     static String nuvioLink(String kind, long id) {
         return "nuvio://tmdb/" + ("movie".equals(kind) ? "movie" : "series") + "/" + id;
-    }
-
-    private long sourceStamp() {
-        long stamp = ((key().hashCode() * 31L + REGION.hashCode()) * 31L + (Prefs.hideAnimation() ? 1 : 0)) * 31L + Config.PLEX_URL.hashCode();
-        if (stremio()) stamp = stamp * 31L + 1;   // off: the same stamp as before, so nothing is fetched again
-        String nuvio = nuvio();
-        if (nuvio != null) stamp = stamp * 31L + nuvio.hashCode();
-        for (String[] service : SERVICES) stamp = stamp * 31L + (installed(service[2]) ? service[2].hashCode() : 0);
-        // Switched on, one found by name counts; off, finding it changes nothing, so nothing is fetched again (a 0 would:
-        // it still multiplies the stamp by 31).
-        for (String[] service : byName) if (installed(service[2])) stamp = stamp * 31L + service[2].hashCode();
-        return stamp;
     }
 
     // MARK: - Watchmode (the title's own page in its app; the free plan's web addresses are what the apps open)
@@ -1174,7 +865,7 @@ final class Recs {
 
     /** Sets p.link from what was looked up before, or looks it up (2 requests of the free plan's 2,500 a month). */
     private void findLink(Pick p) {
-        if (!linksOn() || p.id < 0 || p.pkg == null || p.link != null) return;
+        if (!linksOn() || p.pkg == null || p.link != null) return;
         String saved = cache.getString(linkKey(p), null);
         if (saved != null) {
             p.link = saved.isEmpty() ? null : saved;
@@ -1189,7 +880,6 @@ final class Recs {
                 JSONArray sources = new JSONArray(watchmode("/title/" + found.getJSONObject(0).getInt("id") + "/sources/?regions=" + REGION, watchmodeKey()));
                 String[] service = null;
                 for (String[] s : SERVICES) if (s[1].equals(p.app)) service = s;
-                for (String[] s : byName) if (s[1].equals(p.app)) service = s;
                 for (int i = 0; service != null && i < sources.length() && link.isEmpty(); i++) {
                     JSONObject s = sources.getJSONObject(i);
                     String words = s.optString("name").toLowerCase(Locale.ROOT), name = words.replace(" ", "");
@@ -1247,6 +937,7 @@ final class Recs {
         try {
             int code = c.getResponseCode();
             if (code == 401) throw new IOException(REJECTED);
+            if (code == 404) throw new java.io.FileNotFoundException("TMDB returned HTTP 404");
             if (code != 200) throw new IOException("TMDB returned HTTP " + code);
             return new JSONObject(read(c.getInputStream()));
         } finally {
@@ -1254,97 +945,15 @@ final class Recs {
         }
     }
 
-    // MARK: - Plex (your own library: config.properties "plex_url" and "plex_token")
-
-    /** Only Plex's own https://….plex.direct address (it has a valid certificate): a typo never gets the account token. */
-    private static boolean plexOn() {
-        String url = Config.PLEX_URL.trim();
-        if (Config.PLEX_TOKEN.trim().isEmpty() || !url.startsWith("https://")) return false;
-        try {
-            String host = new java.net.URI(url).getHost();
-            return host != null && host.endsWith(".plex.direct");
-        } catch (java.net.URISyntaxException e) {
-            return false;
-        }
-    }
-
-    /** The connection to the server, with the usual certificate checks: plex_url is Plex's own https://...plex.direct address. */
-    private static HttpURLConnection plexOpen(String path) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(Config.PLEX_URL.trim().replaceAll("/+$", "") + path).openConnection();
-        c.setConnectTimeout(5000);
-        c.setReadTimeout(15000);
-        c.setInstanceFollowRedirects(false);   // HttpURLConnection keeps custom headers across hosts: the token must not follow a redirect
-        c.setRequestProperty("Accept", "application/json");
-        c.setRequestProperty("X-Plex-Token", Config.PLEX_TOKEN.trim());
-        return c;
-    }
-
-    private static JSONObject plexGet(String path) throws Exception {
-        HttpURLConnection c = plexOpen(path);
-        try {
-            int code = c.getResponseCode();
-            if (code != 200) throw new IOException("Plex returned HTTP " + code);
-            return new JSONObject(read(c.getInputStream())).getJSONObject("MediaContainer");
-        } finally {
-            c.disconnect();
-        }
-    }
-
-    /** The newest movies ("movie") or shows ("tv") in the Plex libraries, up to 8. Negative id: apart from TMDB's. */
-    private List<Pick> plexPicks(String kind) throws Exception {
-        List<Pick> out = new ArrayList<>();
-        String server = plexGet("/identity").getString("machineIdentifier");
-        JSONArray sections = plexGet("/library/sections").getJSONArray("Directory");
-        for (int i = 0; i < sections.length(); i++) {
-            JSONObject sec = sections.getJSONObject(i);
-            if (!sec.optString("type").equals(kind.equals("movie") ? "movie" : "show")) continue;
-            JSONArray items = plexGet("/library/sections/" + sec.getString("key")
-                    + "/all?sort=addedAt:desc&X-Plex-Container-Start=0&X-Plex-Container-Size=8").optJSONArray("Metadata");
-            for (int j = 0; items != null && j < items.length(); j++) {
-                JSONObject m = items.getJSONObject(j);
-                if (m.optString("art").isEmpty()) continue;
-                Pick p = new Pick();
-                p.id = -m.getInt("ratingKey");
-                p.kind = kind;
-                p.title = m.optString("title");
-                p.backdrop = m.getString("art");     // the path carries a version: a new image is a new file
-                p.poster = m.optString("thumb");
-                // Plex's own route to the title page (a movie's info, a show's seasons); the slug only decorates it.
-                p.link = "plex://libraries/" + server + "/" + (kind.equals("movie") ? "movie" : "show") + "/"
-                        + p.title.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-") + "/" + m.getInt("ratingKey");
-                p.app = "plex";
-                p.pkg = "com.plexapp.android";
-                List<String> parts = new ArrayList<>();
-                if (kind.equals("tv")) parts.add(Ui.tr("Series"));
-                JSONArray genres = m.optJSONArray("Genre");
-                if (genres != null && genres.length() > 0) {
-                    String name = genres.getJSONObject(0).optString("tag");
-                    parts.add(genre(name));
-                }
-                String length = kind.equals("movie") ? runtime(m.optInt("duration") / 60000) : seasons(m.optInt("childCount"));
-                if (length != null) parts.add(length);
-                parts.add("Plex");
-                p.meta = String.join(" · ", parts);
-                p.detailed = true;
-                out.add(p);
-            }
-        }
-        return out.size() > 8 ? out.subList(0, 8) : out;
-    }
-
-    // MARK: - Images (TMDB originals on disk, up to 24 so the whole list fits; this hour's kept ready in memory)
+    // MARK: - Images (TMDB originals on disk, what prune() keeps; the ones on screen ready in memory)
 
     private void download(Pick p) throws IOException {
         File f = imageFile(p);
-        if (!f.exists()) fetchFile(f, p.id < 0
-                ? plexOpen("/photo/:/transcode?width=1920&height=1080&minSize=1&url=" + URLEncoder.encode(p.backdrop, "UTF-8"))
-                : (HttpURLConnection) new URL(IMAGES + p.backdrop).openConnection());
+        if (!f.exists()) fetchFile(f, (HttpURLConnection) new URL(IMAGES + p.backdrop).openConnection());
         File poster = posterFile(p);
         if (poster == null || poster.exists()) return;
         try {   // the narrow cards: without a poster they crop the backdrop
-            fetchFile(poster, p.id < 0
-                    ? plexOpen("/photo/:/transcode?width=500&height=750&minSize=1&url=" + URLEncoder.encode(p.poster, "UTF-8"))
-                    : (HttpURLConnection) new URL(POSTERS + p.poster).openConnection());
+            fetchFile(poster, (HttpURLConnection) new URL(POSTERS + p.poster).openConnection());
         } catch (IOException e) {
             AppLog.w("poster: " + e.getMessage());
         }
@@ -1357,7 +966,7 @@ final class Recs {
     private void fetchFile(File f, HttpURLConnection c) throws IOException {
         //noinspection ResultOfMethodCallIgnored
         f.getParentFile().mkdirs();
-        File part = new File(f.getPath() + ".part");
+        File part = new File(f.getPath() + "." + Thread.currentThread().getId() + ".part");   // two threads may fetch
         c.setConnectTimeout(8000);
         c.setReadTimeout(20000);
         try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(part)) {
@@ -1375,6 +984,25 @@ final class Recs {
         prune(f.getParentFile());
     }
 
+    /** The photo at the smallest size that still covers the UI's width; a file that can't be read is deleted. */
+    private static Bitmap decode(File f, Pick p) throws IOException {
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(f.getPath(), opts);
+        int width = opts.outWidth, height = opts.outHeight;
+        opts.inJustDecodeBounds = false;
+        opts.inSampleSize = 1;
+        while (width / (opts.inSampleSize * 2) >= Backdrop.W) opts.inSampleSize *= 2;
+        Bitmap b = BitmapFactory.decodeFile(f.getPath(), opts);
+        if (b == null) {
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+            throw new IOException("unreadable image");
+        }
+        AppLog.w("backdrop \u201c" + p.title + "\u201d: " + width + "×" + height + " → " + Backdrop.W + "×" + Backdrop.H);
+        return b;
+    }
+
     /** Reads the photo (≥ the UI's width) and builds the backdrop (Backdrop: cards plus frosted and glass versions). */
     private void loadImage(Pick p) {
         synchronized (images) {
@@ -1383,15 +1011,7 @@ final class Recs {
         File f = imageFile(p);
         try {
             download(p);
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(f.getPath(), bounds);
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = 1;
-            while (bounds.outWidth / (opts.inSampleSize * 2) >= Backdrop.W) opts.inSampleSize *= 2;
-            Bitmap b = BitmapFactory.decodeFile(f.getPath(), opts);
-            if (b == null) throw new IOException("unreadable image");
-            AppLog.w("backdrop \u201c" + p.title + "\u201d: " + bounds.outWidth + "×" + bounds.outHeight + " → " + Backdrop.W + "×" + Backdrop.H);
+            Bitmap b = decode(f, p);
             boolean forLight = light;
             Backdrop backdrop = Backdrop.make(b, forLight);
             if (forLight != light) return;   // the design changed midway: this one is stale
@@ -1440,6 +1060,7 @@ final class Recs {
         synchronized (images) {
             images.keySet().retainAll(keep);
             posters.keySet().retainAll(keep);
+            ambient.clear();
         }
     }
 
@@ -1460,29 +1081,17 @@ final class Recs {
         }
     }
 
-    // MARK: - List cache
-
-    private void save() {
-        try {
-            JSONArray a = new JSONArray();
-            for (Pick p : picks) {
-                a.put(new JSONObject().put("id", p.id).put("kind", p.kind).put("title", p.title).put("backdrop", p.backdrop)
-                        .put("poster", p.poster == null ? "" : p.poster).put("link", p.link == null ? "" : p.link)
-                        .put("meta", p.meta).put("app", p.app == null ? "" : p.app).put("pkg", p.pkg == null ? "" : p.pkg)
-                        .put("servicePkg", p.servicePkg == null ? "" : p.servicePkg)
-                        .put("tag", p.tag == null ? "" : p.tag).put("mine", p.mine).put("detailed", p.detailed));
-            }
-            SharedPreferences.Editor e = cache.edit().putString("picks", a.toString()).putInt("period", period).putLong("listAt", listAt)
-                    .putString("traktActivity", traktActivity).putLong("traktStamp", traktStamp)
-                    .putString("language", listLanguage)
-                    .putLong("keyStamp", keyStamp).putInt("version", CACHE_VERSION);
-            // Watchmode links of titles no longer in the list go (the refused-key mark stays).
-            Set<String> keep = new HashSet<>();
-            for (Pick p : picks) keep.add(linkKey(p));
-            for (String k : cache.getAll().keySet()) if ((k.startsWith("wm:") || k.startsWith("wm2:")) && !k.equals("wm:refused") && !keep.contains(k)) e.remove(k);
-            e.apply();
-        } catch (Exception ignored) {
+    private static JSONArray json(List<Pick> list) throws org.json.JSONException {
+        JSONArray a = new JSONArray();
+        for (Pick p : list) {
+            a.put(new JSONObject().put("id", p.id).put("kind", p.kind).put("title", p.title).put("backdrop", p.backdrop)
+                    .put("poster", p.poster == null ? "" : p.poster).put("link", p.link == null ? "" : p.link)
+                    .put("meta", p.meta).put("app", p.app == null ? "" : p.app).put("pkg", p.pkg == null ? "" : p.pkg)
+                    .put("servicePkg", p.servicePkg == null ? "" : p.servicePkg)
+                    .put("tag", p.tag == null ? "" : p.tag).put("detailed", p.detailed)
+                    .put("watchedAt", p.watchedAt));
         }
+        return a;
     }
 
     private static List<Pick> parse(JSONArray a) {
@@ -1502,7 +1111,7 @@ final class Recs {
             p.pkg = o.optString("pkg").isEmpty() ? null : o.optString("pkg");
             p.servicePkg = o.optString("servicePkg").isEmpty() ? null : o.optString("servicePkg");
             p.tag = o.optString("tag").isEmpty() ? null : o.optString("tag");
-            p.mine = o.optInt("mine");
+            p.watchedAt = o.optString("watchedAt").isEmpty() ? null : o.optString("watchedAt");
             p.detailed = o.optBoolean("detailed");
             out.add(p);
         }

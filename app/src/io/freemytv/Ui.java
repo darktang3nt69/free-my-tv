@@ -77,10 +77,12 @@ final class Ui {
         if (loaded) return;
         loaded = true;
         AssetManager a = c.getAssets();
-        thin = font(a, 32, 200);
-        light = font(a, 32, 300);
-        displayMedium = font(a, 32, 500);
-        displaySemibold = font(a, 32, 600);
+        // Neon cyberpunk fork: the big display sizes (clock, hero titles) use Orbitron; small text stays Inter for
+        // legibility.
+        thin = fontDisplay(a, 200);
+        light = fontDisplay(a, 300);
+        displayMedium = fontDisplay(a, 500);
+        displaySemibold = fontDisplay(a, 600);
         regular = font(a, 14, 400);
         medium = font(a, 14, 500);
         semibold = font(a, 14, 600);
@@ -101,6 +103,18 @@ final class Ui {
         return Typeface.create(Typeface.DEFAULT, weight >= 600 ? Typeface.BOLD : Typeface.NORMAL);
     }
 
+    /** Orbitron (wght only; it has no opsz axis) for the display sizes; Inter at 32 if the file is missing. */
+    private static Typeface fontDisplay(AssetManager a, int weight) {
+        if (has(a, FONT_DISPLAY)) {
+            try {
+                Typeface t = new Typeface.Builder(a, FONT_DISPLAY).setFontVariationSettings("'wght' " + weight).build();
+                if (t != null) return t;
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return font(a, 32, weight);
+    }
+
     /** Only this class touches the Android 9 call, so Ui itself still verifies on Android 8 (like Recording.Node). */
     private static final class Weighted {
         static Typeface create(int weight) {
@@ -109,6 +123,7 @@ final class Ui {
     }
 
     private static final String FONT = "fonts/InterVariable.ttf";
+    private static final String FONT_DISPLAY = "fonts/Orbitron.ttf";   // neon cyberpunk fork
 
     // MARK: - Text in the viewer's language
 

@@ -5,7 +5,6 @@ import android.content.SharedPreferences;
 import android.util.JsonReader;
 import android.util.JsonToken;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
@@ -21,18 +20,14 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
- * Trakt (trakt.tv), only for someone who signs in with their own account: the picks start with what they're in the
- * middle of (continue watching, the next episode), bring in their watchlist and Trakt's recommendations, and leave out
- * what they've watched. It only reads. Needs the person's own API app (config.properties "trakt_client_id"); without
- * it, or until they sign in, nothing here runs and the picks stay TMDB's.
+ * Trakt (trakt.tv), only for someone who signs in with their own account: what they've watched fills the home screen's
+ * cards, its background and the screensaver. It only reads. Needs the person's own API app (config.properties
+ * "trakt_client_id"); without it, or until they sign in, nothing here runs.
  *
  * Signing in is Trakt's device code with PKCE: the TV shows a short code, they type it at trakt.tv/activate on their
  * phone. Only the Client ID is needed, so no secret is ever built into the APK (Trakt made it optional, trakt-api#974).
@@ -44,35 +39,21 @@ final class Trakt {
     private Trakt() {}
 
     private static final String API = "https://api.trakt.tv";
-    /** Watchlist titles read, per kind: candidates (Recs looks them up on TMDB only until it has enough). */
-    static final int WATCHLIST_MAX = 12;
-    /** Trakt's recommendations taken, per kind. */
-    static final int RECOMMENDED_MAX = 10;
-    /** Shows watched most recently whose next episode is looked up (one Trakt request each). */
-    private static final int UP_NEXT_SHOWS = 8;
-
-    /** Something they're in the middle of: a paused movie or episode, or a show's next episode. */
-    static final class Progress {
-        final String key;
-        final int season, episode;     // 0 for a movie
-        final boolean paused;          // stopped partway (Trakt's playback), not the next one up
-
-        Progress(String key, int season, int episode, boolean paused) {
-            this.key = key;
-            this.season = season;
-            this.episode = episode;
-            this.paused = paused;
-        }
-    }
 
     /** What the picks need, as Recs keys ("movie:603", "tv:1396"). */
     static final class Lists {
-        final Set<String> watched = new HashSet<>();
-        /** Trakt's last change to the account (marked watched, added to the watchlist…) when these were read. */
-        String activity = "";
-        final List<Progress> progress = new ArrayList<>();
-        final List<String> watchlistMovies = new ArrayList<>(), watchlistShows = new ArrayList<>();
-        final List<String> recommendedMovies = new ArrayList<>(), recommendedShows = new ArrayList<>();
+        /** Neon cyberpunk fork: "movie:603" or "tv:1399", most recently watched first. */
+        final List<String> watchedRecent = new ArrayList<>();
+        /** Neon cyberpunk fork: watched-at ISO date string ("2024-03-17T...") per key, for "On this day". */
+        final Map<String, String> watchedAt = new HashMap<>();
+        /** Each watched key's title, as Trakt has it: enough to choose what to show without asking TMDB for every one. */
+        final Map<String, String> titles = new HashMap<>();
+        /** Neon cyberpunk fork: every watched movie+show Trakt has, even ones with no TMDB id (so no poster, and
+         *  left out of `watchedRecent`) — the real total, for the stats flash. */
+        int totalWatchedRaw, totalWatchedRawThisYear;
+        /** Neon cyberpunk fork: movies and shows broken out separately, and episodes watched (Trakt's own
+         *  episode-level history, not just "a show counts once"). */
+        int totalMovies, totalMoviesThisYear, totalShows, totalShowsThisYear, totalEpisodes, totalEpisodesThisYear;
     }
 
     // Sign-in in progress (Settings shows it in the Trakt row); null when none.
@@ -236,57 +217,47 @@ final class Trakt {
 
     // MARK: - Lists
 
-    /** Progress, watched titles, the watchlist (newest first) and recommendations, from TMDB ids. Off the UI thread. */
-    static Lists lists(Context c) throws Exception {
+    /** What they've watched, newest first, and the totals: all the ambient background needs. Off the UI thread. */
+    static Lists history(Context c) throws Exception {
         Lists out = new Lists();
-        try {
-            out.activity = activity(c);
-        } catch (Exception e) {
-            AppLog.w("trakt activity: " + e.getMessage());
-        }
-        Map<String, String> watchedAt = new HashMap<>();
-        watched(c, "/sync/watched/movies", "movie", out.watched, watchedAt);
-        List<Seen> shows = watched(c, "/sync/watched/shows?extended=noseasons", "show", out.watched, watchedAt);
-        // Each part on its own: one Trakt endpoint failing leaves the others.
-        try {
-            playback(c, out, watchedAt);
-        } catch (Exception e) {
-            AppLog.w("trakt playback: " + e.getMessage());
-        }
-        try {
-            upNext(c, shows, out);
-        } catch (Exception e) {
-            AppLog.w("trakt up next: " + e.getMessage());
-        }
-        watchlist(c, "/sync/watchlist/movies", "movie", out.watchlistMovies);
-        watchlist(c, "/sync/watchlist/shows", "show", out.watchlistShows);
-        try {
-            recommended(c, "/recommendations/movies?ignore_collected=true&limit=" + RECOMMENDED_MAX * 2, "movie", out.recommendedMovies);
-            recommended(c, "/recommendations/shows?ignore_collected=true&limit=" + RECOMMENDED_MAX * 2, "show", out.recommendedShows);
-        } catch (Exception e) {
-            AppLog.w("trakt recommendations: " + e.getMessage());
-        }
+        watchedTitles(c, out);
+        int[] episodes = episodeCounts(c);   // no catch: a failed read must not be kept for the whole day
+        out.totalEpisodes = episodes[0];
+        out.totalEpisodesThisYear = episodes[1];
+        out.watchedRecent.addAll(out.watchedAt.keySet());
+        out.watchedRecent.sort((a, b) -> out.watchedAt.get(b).compareTo(out.watchedAt.get(a)));
         return out;
     }
 
-    /** A show from /sync/watched/shows: what upNext needs. */
-    private static final class Seen {
-        String key, at;
-        int trakt;
+    /** Fills the watched titles and their totals. */
+    private static void watchedTitles(Context c, Lists out) throws Exception {
+        int[] movieCount = {0, 0}, showCount = {0, 0};
+        watched(c, "/sync/watched/movies", "movie", out, movieCount);
+        watched(c, "/sync/watched/shows?extended=noseasons", "show", out, showCount);
+        out.totalMovies = movieCount[0];
+        out.totalMoviesThisYear = movieCount[1];
+        out.totalShows = showCount[0];
+        out.totalShowsThisYear = showCount[1];
+        out.totalWatchedRaw = movieCount[0] + showCount[0];
+        out.totalWatchedRawThisYear = movieCount[1] + showCount[1];
     }
 
     /**
      * Also when each was last watched or marked watched (`at`): marking a show watched "on its release date" leaves
      * last_watched_at in the past, but last_updated_at is when it was marked. Read as it arrives (a long history is
-     * megabytes of JSON): only the ids and the two dates are kept.
+     * megabytes of JSON): only the ids, the title and the two dates are kept.
+     *
+     * Neon cyberpunk fork: `rawCount` counts every entry Trakt returns, even ones with no TMDB id
+     * (skipped everywhere else, since there's no poster to show for them) — the "titles watched" stat shouldn't
+     * undercount just because some of the account's history wasn't matched to TMDB.
      */
-    private static List<Seen> watched(Context c, String path, String type, Set<String> out, Map<String, String> at) throws Exception {
-        List<Seen> seen = new ArrayList<>();
-        stream(c, path, r -> {
+    private static void watched(Context c, String path, String type, Lists out, int[] rawCount) throws Exception {
+        String thisYear = String.valueOf(java.util.Calendar.getInstance().get(java.util.Calendar.YEAR));
+        Parser perPage = r -> {
             r.beginArray();
             while (r.hasNext()) {
-                String watchedAt = "", updatedAt = "";
-                int tmdb = 0, trakt = 0;
+                String watchedAt = "", updatedAt = "", title = "";
+                int tmdb = 0;
                 r.beginObject();
                 while (r.hasNext()) {
                     String name = r.nextName();
@@ -295,12 +266,14 @@ final class Trakt {
                     else if (name.equals(type) && r.peek() == JsonToken.BEGIN_OBJECT) {
                         r.beginObject();
                         while (r.hasNext()) {
-                            if (r.nextName().equals("ids") && r.peek() == JsonToken.BEGIN_OBJECT) {
+                            String field = r.nextName();
+                            if (field.equals("title")) {
+                                title = string(r);
+                            } else if (field.equals("ids") && r.peek() == JsonToken.BEGIN_OBJECT) {
                                 r.beginObject();
                                 while (r.hasNext()) {
                                     String id = r.nextName();
                                     if (id.equals("tmdb")) tmdb = number(r);
-                                    else if (id.equals("trakt")) trakt = number(r);
                                     else r.skipValue();
                                 }
                                 r.endObject();
@@ -314,18 +287,59 @@ final class Trakt {
                     }
                 }
                 r.endObject();
+                String latest = watchedAt.compareTo(updatedAt) > 0 ? watchedAt : updatedAt;
+                rawCount[0]++;
+                if (latest.startsWith(thisYear)) rawCount[1]++;
                 if (tmdb <= 0) continue;
-                Seen item = new Seen();
-                item.key = (type.equals("show") ? "tv" : "movie") + ":" + tmdb;
-                item.at = watchedAt.compareTo(updatedAt) > 0 ? watchedAt : updatedAt;
-                item.trakt = trakt;
-                out.add(item.key);
-                at.put(item.key, item.at);
-                if (type.equals("show")) seen.add(item);
+                String key = (type.equals("show") ? "tv" : "movie") + ":" + tmdb;
+                out.watchedAt.put(key, latest);
+                out.titles.put(key, title);
             }
             r.endArray();
-        });
-        return seen;
+        };
+        // Trakt paginates /sync/watched/* at 100 a page by default (a large account otherwise looks like it has
+        // only ~100 movies and ~100 shows): a high `limit` usually gets everything in one page, and the loop below
+        // still follows `X-Pagination-Page-Count` for accounts bigger than that.
+        String sep = path.contains("?") ? "&" : "?";
+        int page = 1, pageCount;
+        do {
+            pageCount = stream(c, path + sep + "page=" + page + "&limit=1000", perPage);
+            page++;
+        } while (page <= pageCount);
+    }
+
+    /**
+     * Neon cyberpunk fork: {total episodes watched, episodes watched this year}. /sync/watched/shows never carries
+     * a "seasons" breakdown for an account with no individual episode-play history (e.g. shows bulk-marked watched),
+     * so the all-time count comes from Trakt's own /users/me/stats (its "episodes.watched" tally), and the this-year
+     * count from the item count of /sync/history/episodes for the year (a play-event count, not a distinct-episode
+     * one, but close enough for this flash card).
+     */
+    private static int[] episodeCounts(Context c) throws Exception {
+        int watched = historyCount(c, "/sync/history/episodes?limit=1");
+        int year = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR);
+        String start = year + "-01-01T00:00:00.000Z";
+        String end = (year + 1) + "-01-01T00:00:00.000Z";
+        int thisYear = historyCount(c, "/sync/history/episodes?start_at=" + start + "&end_at=" + end + "&limit=1");
+        return new int[]{watched, thisYear};
+    }
+
+    /** X-Pagination-Item-Count for a paginated GET, without reading its body. */
+    private static int historyCount(Context c, String path) throws Exception {
+        HttpURLConnection h = open("GET", path, token(c));
+        try {
+            int code = h.getResponseCode();
+            if (code != 200) return 0;
+            try (InputStream in = h.getInputStream()) { while (in.read() != -1) { } }
+            String ic = h.getHeaderField("X-Pagination-Item-Count");
+            try {
+                return ic == null ? 0 : Integer.parseInt(ic);
+            } catch (NumberFormatException e) {
+                return 0;
+            }
+        } finally {
+            h.disconnect();
+        }
     }
 
     private static String string(JsonReader r) throws IOException {
@@ -338,85 +352,6 @@ final class Trakt {
         if (r.peek() == JsonToken.NUMBER) return r.nextInt();
         r.skipValue();
         return 0;
-    }
-
-    /** When the account last changed on Trakt (ISO 8601, one small request): the picks are fetched again if it moves. */
-    static String activity(Context c) throws Exception {
-        return new JSONObject(get(c, "/sync/last_activities")).optString("all");
-    }
-
-    /**
-     * Movies and episodes stopped partway, the most recent first. Trakt keeps one there after it's marked watched:
-     * one watched since it was paused is left out (a show's next episode then comes from upNext).
-     */
-    private static void playback(Context c, Lists out, Map<String, String> watchedAt) throws Exception {
-        JSONArray a = new JSONArray(get(c, "/sync/playback?limit=20"));
-        List<JSONObject> items = new ArrayList<>();
-        for (int i = 0; i < a.length(); i++) if (a.optJSONObject(i) != null) items.add(a.optJSONObject(i));
-        Collections.sort(items, (x, y) -> y.optString("paused_at").compareTo(x.optString("paused_at")));
-        for (JSONObject item : items) {
-            boolean movie = "movie".equals(item.optString("type"));
-            String key = key(item, movie ? "movie" : "show");
-            JSONObject ep = movie ? null : item.optJSONObject("episode");
-            if (key == null || has(out.progress, key)) continue;
-            String watched = watchedAt.get(key);
-            if (watched != null && watched.compareTo(item.optString("paused_at")) >= 0) continue;
-            out.progress.add(new Progress(key, ep == null ? 0 : ep.optInt("season"), ep == null ? 0 : ep.optInt("number"), true));
-        }
-    }
-
-    /** The next episode of the shows watched most recently, when one is out. */
-    private static void upNext(Context c, List<Seen> shows, Lists out) throws Exception {
-        List<Seen> items = new ArrayList<>(shows);
-        Collections.sort(items, (x, y) -> y.at.compareTo(x.at));
-        int asked = 0;
-        for (Seen item : items) {
-            if (asked >= UP_NEXT_SHOWS) break;
-            if (item.trakt <= 0 || has(out.progress, item.key)) continue;
-            asked++;
-            JSONObject progress = new JSONObject(get(c, "/shows/" + item.trakt + "/progress/watched?specials=false&count_specials=false"));
-            JSONObject next = progress.optJSONObject("next_episode");
-            if (next == null || progress.optInt("completed") >= progress.optInt("aired")) continue;
-            out.progress.add(new Progress(item.key, next.optInt("season"), next.optInt("number"), false));
-        }
-    }
-
-    private static boolean has(List<Progress> list, String key) {
-        for (Progress p : list) if (p.key.equals(key)) return true;
-        return false;
-    }
-
-    /** Trakt's recommendations for the account, in its order. */
-    private static void recommended(Context c, String path, String type, List<String> out) throws Exception {
-        JSONArray a = new JSONArray(get(c, path));
-        for (int i = 0; i < a.length() && out.size() < RECOMMENDED_MAX; i++) {
-            String key = key(a.optJSONObject(i), type);
-            if (key != null && !out.contains(key)) out.add(key);
-        }
-    }
-
-    /** The newest additions first (listed_at is ISO 8601 in UTC, so it sorts as text). */
-    private static void watchlist(Context c, String path, String type, List<String> out) throws Exception {
-        JSONArray a = new JSONArray(get(c, path));
-        List<JSONObject> items = new ArrayList<>();
-        for (int i = 0; i < a.length(); i++) if (a.optJSONObject(i) != null) items.add(a.optJSONObject(i));
-        Collections.sort(items, (x, y) -> y.optString("listed_at").compareTo(x.optString("listed_at")));
-        for (JSONObject item : items) {
-            if (out.size() >= WATCHLIST_MAX) break;
-            String key = key(item, type);
-            if (key != null && !out.contains(key)) out.add(key);
-        }
-    }
-
-    /**
-     * {"movie": {"ids": {"tmdb": 603}}} → "movie:603"; Trakt's "show" is TMDB's "tv". The recommendations come without
-     * the wrapper ({"ids": …}). Null without a TMDB id.
-     */
-    private static String key(JSONObject item, String type) {
-        JSONObject o = item == null ? null : item.has(type) ? item.optJSONObject(type) : item;
-        JSONObject ids = o == null ? null : o.optJSONObject("ids");
-        int tmdb = ids == null ? 0 : ids.optInt("tmdb");
-        return tmdb > 0 ? (type.equals("show") ? "tv" : "movie") + ":" + tmdb : null;
     }
 
     // MARK: - HTTP
@@ -442,8 +377,8 @@ final class Trakt {
         void read(JsonReader r) throws IOException;
     }
 
-    /** A GET read as it arrives, without the whole body in memory. */
-    private static void stream(Context c, String path, Parser parser) throws Exception {
+    /** A GET read as it arrives, without the whole body in memory. Returns the page count (1 when unpaginated). */
+    private static int stream(Context c, String path, Parser parser) throws Exception {
         HttpURLConnection h = open("GET", path, token(c));
         try {
             int code = h.getResponseCode();
@@ -451,6 +386,13 @@ final class Trakt {
             if (code != 200) throw new IOException("Trakt returned HTTP " + code);
             try (JsonReader r = new JsonReader(new InputStreamReader(new BufferedInputStream(h.getInputStream()), StandardCharsets.UTF_8))) {
                 parser.read(r);
+            }
+            String pc = h.getHeaderField("X-Pagination-Page-Count");
+            if (pc == null) return 1;
+            try {
+                return Integer.parseInt(pc);
+            } catch (NumberFormatException e) {
+                return 1;
             }
         } finally {
             h.disconnect();

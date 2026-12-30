@@ -79,6 +79,11 @@ final class Backdrop {
      * right, so it still reads as your photo. The glass and the drawer stay as they are.
      */
     static Backdrop make(Bitmap src, boolean forLight, boolean own) {
+        return make(src, forLight, own, false);
+    }
+
+    /** `ambient` (light design): the photo itself fills the screen, so `image` is kept, sharp and without scrims; no card. */
+    static Backdrop make(Bitmap src, boolean forLight, boolean own, boolean ambient) {
         // Cropped to 16:9 at the source's resolution first, then filtered down (no step over 2×).
         Bitmap crop = center(src, (float) W / H);
         if (crop != src) src.recycle();
@@ -94,7 +99,7 @@ final class Backdrop {
             // Light design: everything comes from the photo without scrims.
             // The wide card is far wider than the photo: its strip comes off the bottom (under the card's text), not
             // half off the top.
-            Bitmap wide = card(out, WIDE_W, WIDE_H, 0);
+            Bitmap wide = ambient ? null : card(out, WIDE_W, WIDE_H, 0);
             int[] frost = reduce(out, FW, FH, 3, 3);
             int[] light = whiten(frost.clone(), 0.82f);
             int[] glass = reduce(out, GW, GH, 2, 2);
@@ -107,8 +112,10 @@ final class Backdrop {
                 out.recycle();
                 return new Backdrop(null, frost, null, wide, light, lightGlass, night, nightGlass, lightBg, nightBg, GW, GH);
             }
-            out.recycle();
-            return new Backdrop(null, frost, null, wide, light, lightGlass, night, nightGlass);
+            Bitmap image = null;
+            if (ambient) image = gpu(out);
+            else out.recycle();
+            return new Backdrop(image, frost, null, wide, light, lightGlass, night, nightGlass);
         }
 
         float boost = Math.max(0, Math.min(0.3f, (luminance(out, 0, 0.22f, 0.5f, 0.62f) - 0.22f) * 1.1f));

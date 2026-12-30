@@ -76,7 +76,7 @@ final class Scene {
         }
         auroraNode.setUseCompositingLayer(true, layerPaint);
         flatRim.setStyle(Paint.Style.STROKE);
-        flatRim.setColor(0x33FFFFFF);
+        flatRim.setColor(0x4DE23BFF);   // neon cyberpunk fork: magenta-cyan rim instead of plain white
         flatRim.setStrokeWidth(1.5f);
         if (glass == null) {
             sheenPaint.setStyle(Paint.Style.STROKE);
@@ -93,8 +93,9 @@ final class Scene {
         if (glass == null) {
             // The sheen fades over a fixed height from each glass's top edge, drawn with a translate: a local matrix
             // per glass would rebuild the native gradient on every draw on Android 8 to 12.
+            // Neon cyberpunk fork: cyan-tinted sheen instead of plain white.
             sheenPaint.setShader(new android.graphics.LinearGradient(0, 0, 0, Math.max(1, h * 0.1f),
-                    new int[] {0x66FFFFFF, 0x1AFFFFFF, 0x05FFFFFF}, new float[] {0, 0.45f, 1}, Shader.TileMode.CLAMP));
+                    new int[] {0x8850F5FF, 0x2050F5FF, 0x0550F5FF}, new float[] {0, 0.45f, 1}, Shader.TileMode.CLAMP));
         }
         if (aurora != null) {
             aurora.setFloatUniform("res", w, h);
@@ -103,6 +104,28 @@ final class Scene {
             if (imageGlass) liquid.setFloatUniform("imageScale", (float) Backdrop.GW / w, (float) Backdrop.GH / h);
         }
         push();
+    }
+
+    private int accent = 0xFFE23BFF;
+
+    /**
+     * Neon cyberpunk fork: recolors the glass rim and sheen to the current background art's own accent color
+     * (sampled once per pick in HomeView, not per frame) — the shelf reacts to whatever poster is showing instead of
+     * a fixed magenta-cyan.
+     */
+    int accent() {
+        return accent;
+    }
+
+    void setAccent(int color) {
+        if (color == accent) return;
+        accent = color;
+        int rgb = color & 0xFFFFFF;
+        flatRim.setColor((0x4D << 24) | rgb);
+        if (glass == null) {
+            sheenPaint.setShader(new android.graphics.LinearGradient(0, 0, 0, Math.max(1, h * 0.1f),
+                    new int[] {(0x88 << 24) | rgb, (0x20 << 24) | rgb, (0x05 << 24) | rgb}, new float[] {0, 0.45f, 1}, Shader.TileMode.CLAMP));
+        }
     }
 
     /** speed: 1 on the home screen, less on the screensaver; dim: how much to darken (0 to 1). */

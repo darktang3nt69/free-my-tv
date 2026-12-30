@@ -225,13 +225,6 @@ final class Prefs {
 
     static void setCards(int n) { put("cards", n); }
 
-    /** Cartoons and anime out of the picks (Home Settings > Picks): hide_animation in config.properties until changed here. */
-    static boolean hideAnimation() {
-        return sp().getBoolean("hideAnimation", Config.HIDE_ANIMATION);
-    }
-
-    static void setHideAnimation(boolean hide) { put("hideAnimation", hide); }
-
     // MARK: - Picks from
 
     private static String offList;
@@ -255,28 +248,12 @@ final class Prefs {
         return offList;
     }
 
-    /** A service found by its app's name is keyed by its package, and is off until switched on. */
-    private static boolean byName(String key) {
-        return key.indexOf('.') >= 0;
-    }
-
-    private static String onServices() {
-        String saved = sp().getString("servicesOn", "");
-        return saved.isEmpty() ? "," : "," + saved + ",";
-    }
-
     static boolean serviceOff(String key) {
         if (key == null) return false;
-        return byName(key) ? !onServices().contains("," + key + ",") : offServices().contains("," + key + ",");
+        return offServices().contains("," + key + ",");
     }
 
     static void setServiceOff(String key, boolean off) {
-        if (byName(key)) {
-            String on = onServices().replace("," + key + ",", ",");
-            if (!off) on += key + ",";
-            put("servicesOn", on.length() > 1 ? on.substring(1, on.length() - 1) : "");
-            return;
-        }
         String list = offServices();
         list = off ? (serviceOff(key) ? list : list + key + ",") : list.replace("," + key + ",", ",");
         put("servicesOff", list.length() > 1 ? list.substring(1, list.length() - 1) : "");
@@ -312,6 +289,35 @@ final class Prefs {
     /** OK on the screensaver opens the title it shows, in its app; any other key only closes it. Off: any key closes it. */
     static boolean saverWatch() { return sp().getBoolean("saverWatch", false); }
     static void setSaverWatch(boolean on) { put("saverWatch", on); }
+
+    /** Neon cyberpunk fork: screensaver shows posters of what you've watched on Trakt, ahead of photos and picks. */
+    static boolean saverTraktWatched() { return sp().getBoolean("saverTraktWatched", false); }
+    static void setSaverTraktWatched(boolean on) { put("saverTraktWatched", on); }
+
+    // Neon cyberpunk fork: the Trakt-watched ambient background's own effects.
+    static boolean kenBurns() { return sp().getBoolean("kenBurns", true); }
+    static void setKenBurns(boolean on) { put("kenBurns", on); }
+
+    static boolean vignette() { return sp().getBoolean("vignette", true); }
+    static void setVignette(boolean on) { put("vignette", on); }
+
+    static boolean breathingGlow() { return sp().getBoolean("breathingGlow", true); }
+    static void setBreathingGlow(boolean on) { put("breathingGlow", on); }
+
+    static boolean weatherOverlay() { return sp().getBoolean("weatherOverlay", true); }
+    static void setWeatherOverlay(boolean on) { put("weatherOverlay", on); }
+
+    /** Minutes between background changes (1, 5, 10, 15 or 30). */
+    static int bgMinutes() { return sp().getInt("bgMinutes", 5); }
+    static void setBgMinutes(int m) { put("bgMinutes", m); }
+
+    /** The last date (yyyy-MM-dd, local) "On this day" was shown, so it shows once per day, not every restart. */
+    static String onThisDayShown() { return sp().getString("onThisDayShown", ""); }
+    static void setOnThisDayShown(String date) { put("onThisDayShown", date); }
+
+    /** Same idea, for the once-a-day watched-count flash. */
+    static String statsShown() { return sp().getString("statsShown", ""); }
+    static void setStatsShown(String date) { put("statsShown", date); }
 
     // MARK: - Top of the home screen
 
